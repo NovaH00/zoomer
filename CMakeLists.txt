@@ -24,6 +24,7 @@ endif()
 
 set(SRCS
     src/main.cpp
+    src/stb_easy_font.h
 )
 
 # Executable

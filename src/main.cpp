@@ -1,5 +1,6 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#include "stb_easy_font.h"
 #include <SDL2/SDL.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
@@ -8,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <format>
 #include <print>
 #include <string>
 #include <vector>
@@ -86,6 +89,77 @@ DesktopLayout getDesktopLayout() {
     return layout;
 }
 
+enum class DrawTool {
+    Pen,
+    Measure,
+};
+
+struct Drawing {
+    DrawTool tool = DrawTool::Pen;
+    std::vector<SDL_FPoint> points;  // canvas (screenshot) pixels
+};
+
+// Draw a thick line as two triangles. Uses SDL_RenderGeometry, no extra deps.
+static void drawThickLine(SDL_Renderer* renderer, float x0, float y0, float x1, float y1,
+                          float thickness, SDL_Color color) {
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.0001f) return;
+
+    const float nx = -dy / len * thickness * 0.5f;
+    const float ny = dx / len * thickness * 0.5f;
+
+    const SDL_Vertex vertices[6] = {
+        { { x0 + nx, y0 + ny }, color, { 0.0f, 0.0f } },
+        { { x1 + nx, y1 + ny }, color, { 0.0f, 0.0f } },
+        { { x1 - nx, y1 - ny }, color, { 0.0f, 0.0f } },
+        { { x0 + nx, y0 + ny }, color, { 0.0f, 0.0f } },
+        { { x1 - nx, y1 - ny }, color, { 0.0f, 0.0f } },
+        { { x0 - nx, y0 - ny }, color, { 0.0f, 0.0f } },
+    };
+    SDL_RenderGeometry(renderer, nullptr, vertices, 6, nullptr, 0);
+}
+
+// Draw text with stb_easy_font, scaled around (x, y). Returns the drawn width.
+static float drawTextScaled(SDL_Renderer* renderer, float x, float y, const char* text,
+                            SDL_Color color, float scale) {
+    const std::size_t len = std::strlen(text);
+    std::vector<char> buffer(len * 400 + 1024);
+    unsigned char rgba[4] = { color.r, color.g, color.b, color.a };
+    const int quads = stb_easy_font_print(
+        0.0f, 0.0f, const_cast<char*>(text), rgba, buffer.data(),
+        static_cast<int>(buffer.size()));
+
+    std::vector<SDL_Vertex> vertices;
+    vertices.reserve(static_cast<std::size_t>(quads) * 6);
+    for (int q = 0; q < quads; ++q) {
+        SDL_Vertex quad[4];
+        for (int v = 0; v < 4; ++v) {
+            const char* src = buffer.data() + (static_cast<std::size_t>(q) * 4 + v) * 16;
+            float vx = 0.0f;
+            float vy = 0.0f;
+            std::memcpy(&vx, src + 0, sizeof(float));
+            std::memcpy(&vy, src + 4, sizeof(float));
+            quad[v].position = SDL_FPoint{ x + vx * scale, y + vy * scale };
+            quad[v].color = color;
+            quad[v].tex_coord = SDL_FPoint{ 0.0f, 0.0f };
+        }
+        vertices.push_back(quad[0]);
+        vertices.push_back(quad[1]);
+        vertices.push_back(quad[2]);
+        vertices.push_back(quad[0]);
+        vertices.push_back(quad[2]);
+        vertices.push_back(quad[3]);
+    }
+
+    if (!vertices.empty()) {
+        SDL_RenderGeometry(renderer, nullptr, vertices.data(),
+                           static_cast<int>(vertices.size()), nullptr, 0);
+    }
+    return static_cast<float>(stb_easy_font_width(const_cast<char*>(text))) * scale;
+}
+
 // Direct GNOME Shell D-Bus screenshot: captures area directly via compositor in ~90ms
 bool captureScreenGNOME(int x, int y, int width, int height, const char* outPath) {
     GError* error = nullptr;
@@ -147,6 +221,7 @@ bool captureScreenGNOME(int x, int y, int width, int height, const char* outPath
 }
 
 int main(int argc, char* argv[]) {
+    stb_easy_font_spacing(0.0f);
     DesktopLayout layout = getDesktopLayout();
     const char* tmpPath = "/dev/shm/zoomer_shot.png";
 
@@ -328,6 +403,116 @@ int main(int argc, char* argv[]) {
 
     bool isDragging = false;
 
+    // Annotation state. Points live in canvas space so drawings follow zoom/pan.
+    std::vector<Drawing> drawings;
+    Drawing activeDrawing;
+    bool isDrawing = false;
+    bool drawMode = false;
+    SDL_Cursor* arrowCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
+    SDL_Cursor* crosshairCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+
+    const SDL_Color ANNOTATION_COLOR = { 255, 59, 48, 255 };
+    const SDL_Color LABEL_TEXT_COLOR = { 255, 255, 255, 255 };
+    const float ANNOTATION_THICKNESS = 2.5f;
+
+    auto screenToWorld = [&](float sx, float sy) {
+        return SDL_FPoint{ (sx - currentOffX) / currentZoom,
+                           (sy - currentOffY) / currentZoom };
+    };
+    auto worldToScreen = [&](const SDL_FPoint& p) {
+        return SDL_FPoint{ currentOffX + p.x * currentZoom,
+                           currentOffY + p.y * currentZoom };
+    };
+
+    auto finishStroke = [&]() {
+        if (activeDrawing.tool == DrawTool::Measure) {
+            if (activeDrawing.points.size() >= 2) {
+                const SDL_FPoint& a = activeDrawing.points[0];
+                const SDL_FPoint& b = activeDrawing.points[1];
+                if (std::hypot(b.x - a.x, b.y - a.y) >= 0.5f) {
+                    drawings.push_back(activeDrawing);
+                }
+            }
+        } else if (activeDrawing.points.size() >= 2) {
+            drawings.push_back(activeDrawing);
+        }
+        activeDrawing.points.clear();
+    };
+
+    auto drawDrawing = [&](const Drawing& drawing) {
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
+        if (drawing.tool == DrawTool::Pen) {
+            for (std::size_t i = 1; i < drawing.points.size(); ++i) {
+                const SDL_FPoint a = worldToScreen(drawing.points[i - 1]);
+                const SDL_FPoint b = worldToScreen(drawing.points[i]);
+                drawThickLine(renderer, a.x, a.y, b.x, b.y, ANNOTATION_THICKNESS,
+                              ANNOTATION_COLOR);
+            }
+            return;
+        }
+
+        if (drawing.points.size() < 2) return;
+        const SDL_FPoint a = worldToScreen(drawing.points[0]);
+        const SDL_FPoint b = worldToScreen(drawing.points[1]);
+
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+
+        // Inline pixel measurement at the midpoint, fixed screen size.
+        const float worldDx = drawing.points[1].x - drawing.points[0].x;
+        const float worldDy = drawing.points[1].y - drawing.points[0].y;
+        const long pixels = std::lround(std::sqrt(worldDx * worldDx + worldDy * worldDy));
+        const std::string label = std::format("{}px", pixels);
+
+        const float textScale = 2.0f;
+        const float gap = 6.0f;
+        const float textW =
+            static_cast<float>(stb_easy_font_width(const_cast<char*>(label.c_str()))) * textScale;
+        const float glyphHeight = 8.0f * textScale;
+
+        const float midX = (a.x + b.x) * 0.5f;
+        const float midY = (a.y + b.y) * 0.5f;
+        const float textX = std::clamp(midX - textW * 0.5f, 0.0f,
+                                       std::max(0.0f, viewW - textW));
+        const float textY = std::clamp(midY - glyphHeight * 0.5f, 0.0f,
+                                       std::max(0.0f, viewH - glyphHeight));
+
+        if (len > 0.0001f) {
+            const float ux = dx / len;
+            const float uy = dy / len;
+
+            // Endpoint ticks, perpendicular to the line.
+            const float nx = -uy * 6.0f;
+            const float ny = ux * 6.0f;
+            drawThickLine(renderer, a.x - nx, a.y - ny, a.x + nx, a.y + ny,
+                          1.5f, ANNOTATION_COLOR);
+            drawThickLine(renderer, b.x - nx, b.y - ny, b.x + nx, b.y + ny,
+                          1.5f, ANNOTATION_COLOR);
+
+            // Split line around label: ---- 50px ----
+            const float gapHalf = textW * 0.5f + gap;
+            const float tMid = ((textX + textW * 0.5f) - a.x) * ux +
+                               ((textY + glyphHeight * 0.5f) - a.y) * uy;
+            const float t0 = std::clamp(tMid - gapHalf, 0.0f, len);
+            const float t1 = std::clamp(tMid + gapHalf, 0.0f, len);
+
+            if (t0 > 0.5f) {
+                drawThickLine(renderer, a.x, a.y, a.x + ux * t0, a.y + uy * t0,
+                              ANNOTATION_THICKNESS, ANNOTATION_COLOR);
+            }
+            if (t1 < len - 0.5f) {
+                drawThickLine(renderer, a.x + ux * t1, a.y + uy * t1, b.x, b.y,
+                              ANNOTATION_THICKNESS, ANNOTATION_COLOR);
+            }
+        } else {
+            drawThickLine(renderer, a.x, a.y, b.x, b.y, ANNOTATION_THICKNESS, ANNOTATION_COLOR);
+        }
+
+        drawTextScaled(renderer, textX, textY, label.c_str(), LABEL_TEXT_COLOR, textScale);
+    };
+
     Uint64 lastTime = SDL_GetPerformanceCounter();
     const Uint64 perfFreq = SDL_GetPerformanceFrequency();
 
@@ -348,6 +533,23 @@ int main(int argc, char* argv[]) {
                 spotlightOn = false;
             } else if (ev.key.keysym.sym == SDLK_l) {
                 spotlightOn = !spotlightOn;
+            } else if (ev.key.keysym.sym == SDLK_d) {
+                drawMode = !drawMode;
+                isDrawing = false;
+                activeDrawing.points.clear();
+                SDL_Cursor* cursor = drawMode ? crosshairCursor : arrowCursor;
+                if (cursor) {
+                    SDL_SetCursor(cursor);
+                }
+            } else if (ev.key.keysym.sym == SDLK_x) {
+                drawings.clear();
+                activeDrawing.points.clear();
+                isDrawing = false;
+            } else if (ev.key.keysym.sym == SDLK_z &&
+                       (SDL_GetModState() & KMOD_CTRL) != 0) {
+                if (!drawings.empty()) {
+                    drawings.pop_back();
+                }
             } else if (ev.key.keysym.sym == SDLK_LEFTBRACKET) {
                 spotlightRadius = std::max(60.0f, spotlightRadius - 20.0f);
             } else if (ev.key.keysym.sym == SDLK_RIGHTBRACKET) {
@@ -409,8 +611,22 @@ int main(int argc, char* argv[]) {
                     spotlightOn = false;
                 }
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
-                // Left mouse button drags around the canvas, including between screens
-                isDragging = true;
+                if (drawMode) {
+                    updateLiveCursor();
+                    activeDrawing.tool = (SDL_GetModState() & KMOD_SHIFT) != 0
+                        ? DrawTool::Measure
+                        : DrawTool::Pen;
+                    activeDrawing.points.clear();
+                    const SDL_FPoint p = screenToWorld(cursorLogicalX, cursorLogicalY);
+                    activeDrawing.points.push_back(p);
+                    if (activeDrawing.tool == DrawTool::Measure) {
+                        activeDrawing.points.push_back(p);
+                    }
+                    isDrawing = true;
+                } else {
+                    // Left mouse button drags around the canvas, including between screens
+                    isDragging = true;
+                }
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                 targetZoom = 1.0f;
                 targetOffX = homeOffX;
@@ -418,12 +634,30 @@ int main(int argc, char* argv[]) {
                 spotlightOn = false;
             }
         } else if (ev.type == SDL_MOUSEBUTTONUP) {
-            if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_MIDDLE) {
+            if (ev.button.button == SDL_BUTTON_LEFT) {
+                if (isDrawing) {
+                    finishStroke();
+                    isDrawing = false;
+                }
+                isDragging = false;
+            } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
                 isDragging = false;
             }
         } else if (ev.type == SDL_MOUSEMOTION) {
             updateLiveCursor();
-            if (isDragging) {
+            if (isDrawing) {
+                const SDL_FPoint p = screenToWorld(cursorLogicalX, cursorLogicalY);
+                if (activeDrawing.tool == DrawTool::Measure) {
+                    if (activeDrawing.points.size() >= 2) {
+                        activeDrawing.points[1] = p;
+                    }
+                } else if (!activeDrawing.points.empty()) {
+                    const SDL_FPoint& last = activeDrawing.points.back();
+                    if (std::hypot(p.x - last.x, p.y - last.y) * currentZoom >= 1.5f) {
+                        activeDrawing.points.push_back(p);
+                    }
+                }
+            } else if (isDragging) {
                 targetOffX = clampOffX(targetOffX + static_cast<float>(ev.motion.xrel), targetZoom);
                 targetOffY = clampOffY(targetOffY + static_cast<float>(ev.motion.yrel), targetZoom);
 
@@ -449,7 +683,7 @@ int main(int argc, char* argv[]) {
         bool isZoomAnimating = (std::abs(currentZoom - targetZoom) > 0.0001f ||
                                 std::abs(currentOffX - targetOffX) > 0.01f ||
                                 std::abs(currentOffY - targetOffY) > 0.01f ||
-                                isDragging);
+                                isDragging || isDrawing);
 
         if (isZoomAnimating) {
             float factor = 1.0f - std::exp(-18.0f * dt);
@@ -541,12 +775,23 @@ int main(int argc, char* argv[]) {
             SDL_RenderCopyF(renderer, dimMaskTexture, nullptr, &spotRect);
         }
 
-        // 3. Yellow frame so the window is immediately recognizable as an overlay
+        // 3. Annotations, drawn above the screenshot and spotlight so they stay visible
+        for (const Drawing& drawing : drawings) {
+            drawDrawing(drawing);
+        }
+        if (isDrawing) {
+            drawDrawing(activeDrawing);
+        }
+
+        // 4. Frame lets you see the mode: yellow = view, green = draw
         const float BORDER_THICKNESS = 3.0f;
         const float borderW = viewW;
         const float borderH = viewH;
+        const Uint8 borderR = drawMode ? 0x33 : 0xFF;
+        const Uint8 borderG = drawMode ? 0xFF : 0xDD;
+        const Uint8 borderB = drawMode ? 0x66 : 0x33;
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
-        SDL_SetRenderDrawColor(renderer, 0xFF, 0xDD, 0x33, 0xFF);
+        SDL_SetRenderDrawColor(renderer, borderR, borderG, borderB, 0xFF);
         const SDL_FRect borderRects[4] = {
             { 0.0f, 0.0f, borderW, BORDER_THICKNESS },
             { 0.0f, borderH - BORDER_THICKNESS, borderW, BORDER_THICKNESS },
@@ -568,6 +813,8 @@ int main(int argc, char* argv[]) {
     if (xDisplay) {
         XCloseDisplay(xDisplay);
     }
+    if (arrowCursor) SDL_FreeCursor(arrowCursor);
+    if (crosshairCursor) SDL_FreeCursor(crosshairCursor);
     SDL_DestroyTexture(dimMaskTexture);
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
