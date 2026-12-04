@@ -9,8 +9,8 @@ cmake --build build -j4
 ```
 
 # Control
-- Scroll wheel: Zoom in/out
+- Scroll wheel: Zoom in/out (zoom fully out to see all screens)
 - Ctrl + Scroll wheel: Increase/decrease the spotlight size
-- Left mouse button: Drag the view point around while zoomed in
-- Right mouse button: Reset the view point
+- Left mouse button: Pan across the canvas
+- Right mouse button: Reset the view to the current screen
 - Middle mouse button: Toggle light bulb effect

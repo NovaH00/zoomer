@@ -12,7 +12,16 @@
 #include <string>
 #include <vector>
 
-struct MonitorRect {
+struct MonitorInfo {
+    int x = 0;
+    int y = 0;
+    int width = 1920;
+    int height = 1080;
+    bool primary = false;
+};
+
+struct DesktopLayout {
+    std::vector<MonitorInfo> monitors;
     int x = 0;
     int y = 0;
     int width = 1920;
@@ -20,29 +29,61 @@ struct MonitorRect {
     int primaryIndex = 0;
 };
 
-MonitorRect getPrimaryMonitorBounds() {
-    MonitorRect rect;
+DesktopLayout getDesktopLayout() {
+    DesktopLayout layout;
     Display* dpy = XOpenDisplay(nullptr);
-    if (!dpy) return rect;
+    if (!dpy) {
+        layout.monitors.push_back({ 0, 0, 1920, 1080, true });
+        return layout;
+    }
 
     Window root = DefaultRootWindow(dpy);
     int count = 0;
     XRRMonitorInfo* monitors = XRRGetMonitors(dpy, root, True, &count);
     if (monitors && count > 0) {
+        int maxX = 0;
+        int maxY = 0;
+        bool first = true;
         for (int i = 0; i < count; ++i) {
-            if (monitors[i].primary) {
-                rect.x = monitors[i].x;
-                rect.y = monitors[i].y;
-                rect.width = monitors[i].width;
-                rect.height = monitors[i].height;
-                rect.primaryIndex = i;
-                break;
+            MonitorInfo m;
+            m.x = monitors[i].x;
+            m.y = monitors[i].y;
+            m.width = monitors[i].width;
+            m.height = monitors[i].height;
+            m.primary = monitors[i].primary != 0;
+            if (m.primary) {
+                layout.primaryIndex = static_cast<int>(layout.monitors.size());
+            }
+            layout.monitors.push_back(m);
+
+            if (first) {
+                layout.x = m.x;
+                layout.y = m.y;
+                maxX = m.x + m.width;
+                maxY = m.y + m.height;
+                first = false;
+            } else {
+                layout.x = std::min(layout.x, m.x);
+                layout.y = std::min(layout.y, m.y);
+                maxX = std::max(maxX, m.x + m.width);
+                maxY = std::max(maxY, m.y + m.height);
             }
         }
+        layout.width = maxX - layout.x;
+        layout.height = maxY - layout.y;
         XRRFreeMonitors(monitors);
     }
     XCloseDisplay(dpy);
-    return rect;
+
+    if (layout.monitors.empty()) {
+        layout.monitors.push_back({ 0, 0, 1920, 1080, true });
+        layout.x = 0;
+        layout.y = 0;
+        layout.width = 1920;
+        layout.height = 1080;
+        layout.primaryIndex = 0;
+    }
+    return layout;
 }
 
 // Direct GNOME Shell D-Bus screenshot: captures area directly via compositor in ~90ms
@@ -106,14 +147,11 @@ bool captureScreenGNOME(int x, int y, int width, int height, const char* outPath
 }
 
 int main(int argc, char* argv[]) {
-    MonitorRect primary = getPrimaryMonitorBounds();
+    DesktopLayout layout = getDesktopLayout();
     const char* tmpPath = "/dev/shm/zoomer_shot.png";
-    bool capturedArea = false;
 
-    // 1. Fast capture: direct GNOME Shell D-Bus ScreenshotArea (~90ms)
-    if (captureScreenGNOME(primary.x, primary.y, primary.width, primary.height, tmpPath)) {
-        capturedArea = true;
-    } else {
+    // 1. Fast capture: one GNOME Shell D-Bus call over the full monitor layout
+    if (!captureScreenGNOME(layout.x, layout.y, layout.width, layout.height, tmpPath)) {
         // Fallback: gnome-screenshot CLI if D-Bus is unavailable
         std::string cmd = std::string("gnome-screenshot -f ") + tmpPath;
         if (std::system(cmd.c_str()) != 0) {
@@ -137,8 +175,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Open fullscreen window on target monitor (defaults to primary)
-    int displayIndex = (argc >= 2) ? std::stoi(argv[1]) : primary.primaryIndex;
+    // 3. Open fullscreen window on the target monitor (defaults to primary)
+    int displayIndex = layout.primaryIndex;
+    if (argc >= 2) {
+        try {
+            displayIndex = std::stoi(argv[1]);
+        } catch (...) {
+            displayIndex = layout.primaryIndex;
+        }
+    }
+    displayIndex = std::clamp(displayIndex, 0, static_cast<int>(layout.monitors.size()) - 1);
+    const MonitorInfo& view = layout.monitors[displayIndex];
+
     SDL_Window* window = SDL_CreateWindow(
         "Viewer",
         SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex),
@@ -151,7 +199,7 @@ int main(int argc, char* argv[]) {
     SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     SDL_GL_SetSwapInterval(0);
-    SDL_RenderSetLogicalSize(renderer, primary.width, primary.height);
+    SDL_RenderSetLogicalSize(renderer, view.width, view.height);
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     SDL_Texture* texture = SDL_CreateTexture(
@@ -199,31 +247,60 @@ int main(int argc, char* argv[]) {
     }
     SDL_UpdateTexture(dimMaskTexture, nullptr, maskPixels.data(), SPOT_SIZE * 4);
 
-    // 5. Source rectangle: cropped directly to primary monitor
-    SDL_Rect srcRect = capturedArea
-        ? SDL_Rect{ 0, 0, primary.width, primary.height }
-        : SDL_Rect{ primary.x, primary.y, primary.width, primary.height };
+    // 5. Canvas = bounding box of all monitors. The capture holds every monitor at
+    //    its real position, with black where no monitor exists.
+    const float canvasW = static_cast<float>(layout.width);
+    const float canvasH = static_cast<float>(layout.height);
+    const float viewW = static_cast<float>(view.width);
+    const float viewH = static_cast<float>(view.height);
+
+    // Zoom is logical screen pixels per canvas pixel. 1.0 = native size.
+    const float fitZoom = std::min(viewW / canvasW, viewH / canvasH);
+
+    // Start at 1:1, aligned with the monitor the window opens on.
+    const float homeOffX = -static_cast<float>(view.x - layout.x);
+    const float homeOffY = -static_cast<float>(view.y - layout.y);
+
+    // Let the user pan this far past the canvas edge, then stop.
+    const float PAN_MARGIN_X = viewW * 0.25f;
+    const float PAN_MARGIN_Y = viewH * 0.25f;
+
+    auto clampPan = [](float off, float viewSize, float renderedSize, float margin) {
+        const float lo = viewSize - margin - renderedSize;
+        const float hi = margin;
+        if (lo > hi) {
+            // Canvas is smaller than the window: keep it centered.
+            return (viewSize - renderedSize) * 0.5f;
+        }
+        return std::clamp(off, lo, hi);
+    };
+    auto clampOffX = [&](float off, float zoom) {
+        return clampPan(off, viewW, canvasW * zoom, PAN_MARGIN_X);
+    };
+    auto clampOffY = [&](float off, float zoom) {
+        return clampPan(off, viewH, canvasH * zoom, PAN_MARGIN_Y);
+    };
 
     // Zoom and pan state
     float currentZoom = 1.0f;
     float targetZoom = 1.0f;
-    float currentOffX = 0.0f;
-    float currentOffY = 0.0f;
-    float targetOffX = 0.0f;
-    float targetOffY = 0.0f;
+    float currentOffX = homeOffX;
+    float currentOffY = homeOffY;
+    float targetOffX = homeOffX;
+    float targetOffY = homeOffY;
 
     // Lightbulb spotlight state
     const float MAX_DIM_ALPHA = 0.72f;
     bool spotlightOn = false;
     bool forceSpotlightOff = false;
-    float spotlightRadius = static_cast<float>(primary.height) * 0.22f;
+    float spotlightRadius = viewH * 0.22f;
 
     // Direct X11 pointer querying for zero-latency cursor tracking
     Display* xDisplay = XOpenDisplay(nullptr);
     Window xRoot = xDisplay ? DefaultRootWindow(xDisplay) : 0;
 
-    float cursorLogicalX = static_cast<float>(primary.width) * 0.5f;
-    float cursorLogicalY = static_cast<float>(primary.height) * 0.5f;
+    float cursorLogicalX = viewW * 0.5f;
+    float cursorLogicalY = viewH * 0.5f;
 
     auto updateLiveCursor = [&]() {
         if (xDisplay) {
@@ -231,10 +308,10 @@ int main(int argc, char* argv[]) {
             int rx = 0, ry = 0, wx = 0, wy = 0;
             unsigned int mask = 0;
             if (XQueryPointer(xDisplay, xRoot, &r_ret, &c_ret, &rx, &ry, &wx, &wy, &mask)) {
-                cursorLogicalX = static_cast<float>(rx - primary.x);
-                cursorLogicalY = static_cast<float>(ry - primary.y);
-                cursorLogicalX = std::clamp(cursorLogicalX, 0.0f, static_cast<float>(primary.width));
-                cursorLogicalY = std::clamp(cursorLogicalY, 0.0f, static_cast<float>(primary.height));
+                cursorLogicalX = static_cast<float>(rx - view.x);
+                cursorLogicalY = static_cast<float>(ry - view.y);
+                cursorLogicalX = std::clamp(cursorLogicalX, 0.0f, viewW);
+                cursorLogicalY = std::clamp(cursorLogicalY, 0.0f, viewH);
                 return;
             }
         }
@@ -243,8 +320,8 @@ int main(int argc, char* argv[]) {
         float mx = static_cast<float>(winX);
         float my = static_cast<float>(winY);
         SDL_RenderWindowToLogical(renderer, winX, winY, &mx, &my);
-        cursorLogicalX = std::clamp(mx, 0.0f, static_cast<float>(primary.width));
-        cursorLogicalY = std::clamp(my, 0.0f, static_cast<float>(primary.height));
+        cursorLogicalX = std::clamp(mx, 0.0f, viewW);
+        cursorLogicalY = std::clamp(my, 0.0f, viewH);
     };
 
     updateLiveCursor();
@@ -266,15 +343,15 @@ int main(int argc, char* argv[]) {
             } else if (ev.key.keysym.sym == SDLK_r || ev.key.keysym.sym == SDLK_0 ||
                        ev.key.keysym.sym == SDLK_BACKSPACE) {
                 targetZoom = 1.0f;
-                targetOffX = 0.0f;
-                targetOffY = 0.0f;
+                targetOffX = homeOffX;
+                targetOffY = homeOffY;
                 spotlightOn = false;
             } else if (ev.key.keysym.sym == SDLK_l) {
                 spotlightOn = !spotlightOn;
             } else if (ev.key.keysym.sym == SDLK_LEFTBRACKET) {
                 spotlightRadius = std::max(60.0f, spotlightRadius - 20.0f);
             } else if (ev.key.keysym.sym == SDLK_RIGHTBRACKET) {
-                spotlightRadius = std::min(static_cast<float>(primary.height) * 0.7f, spotlightRadius + 20.0f);
+                spotlightRadius = std::min(viewH * 0.7f, spotlightRadius + 20.0f);
             }
         } else if (ev.type == SDL_MOUSEWHEEL) {
             float wheelDelta = (ev.wheel.preciseY != 0.0f) ? ev.wheel.preciseY
@@ -291,7 +368,7 @@ int main(int argc, char* argv[]) {
                     spotlightRadius = std::clamp(
                         spotlightRadius + wheelDelta * 40.0f,
                         60.0f,
-                        static_cast<float>(primary.height) * 0.7f
+                        viewH * 0.7f
                     );
                     if (!forceSpotlightOff) {
                         spotlightOn = true;
@@ -303,22 +380,18 @@ int main(int argc, char* argv[]) {
                 float v = (cursorLogicalY - currentOffY) / currentZoom;
 
                 float zoomFactor = std::pow(1.20f, wheelDelta);
-                float newTargetZoom = std::clamp(targetZoom * zoomFactor, 1.0f, 32.0f);
+                float newTargetZoom = std::clamp(targetZoom * zoomFactor, fitZoom, 32.0f);
 
-                if (newTargetZoom <= 1.0001f) {
-                    targetZoom = 1.0f;
-                    targetOffX = 0.0f;
-                    targetOffY = 0.0f;
+                if (newTargetZoom <= fitZoom + 0.0001f) {
+                    // Fully zoomed out: show the whole canvas, centered.
+                    targetZoom = fitZoom;
+                    targetOffX = (viewW - canvasW * targetZoom) * 0.5f;
+                    targetOffY = (viewH - canvasH * targetZoom) * 0.5f;
                     spotlightOn = false;
                 } else {
                     targetZoom = newTargetZoom;
-                    targetOffX = cursorLogicalX - targetZoom * u;
-                    targetOffY = cursorLogicalY - targetZoom * v;
-
-                    float minOffX = (1.0f - targetZoom) * primary.width;
-                    float minOffY = (1.0f - targetZoom) * primary.height;
-                    targetOffX = std::clamp(targetOffX, minOffX, 0.0f);
-                    targetOffY = std::clamp(targetOffY, minOffY, 0.0f);
+                    targetOffX = clampOffX(cursorLogicalX - targetZoom * u, targetZoom);
+                    targetOffY = clampOffY(cursorLogicalY - targetZoom * v, targetZoom);
 
                     if(!forceSpotlightOff) {
                         spotlightOn = true;
@@ -336,14 +409,12 @@ int main(int argc, char* argv[]) {
                     spotlightOn = false;
                 }
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
-                // Left mouse button drags around the zoomed screen
-                if (targetZoom > 1.0f || currentZoom > 1.0f) {
-                    isDragging = true;
-                }
+                // Left mouse button drags around the canvas, including between screens
+                isDragging = true;
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                 targetZoom = 1.0f;
-                targetOffX = 0.0f;
-                targetOffY = 0.0f;
+                targetOffX = homeOffX;
+                targetOffY = homeOffY;
                 spotlightOn = false;
             }
         } else if (ev.type == SDL_MOUSEBUTTONUP) {
@@ -353,13 +424,8 @@ int main(int argc, char* argv[]) {
         } else if (ev.type == SDL_MOUSEMOTION) {
             updateLiveCursor();
             if (isDragging) {
-                targetOffX += static_cast<float>(ev.motion.xrel);
-                targetOffY += static_cast<float>(ev.motion.yrel);
-
-                float minOffX = (1.0f - targetZoom) * primary.width;
-                float minOffY = (1.0f - targetZoom) * primary.height;
-                targetOffX = std::clamp(targetOffX, minOffX, 0.0f);
-                targetOffY = std::clamp(targetOffY, minOffY, 0.0f);
+                targetOffX = clampOffX(targetOffX + static_cast<float>(ev.motion.xrel), targetZoom);
+                targetOffY = clampOffY(targetOffY + static_cast<float>(ev.motion.yrel), targetZoom);
 
                 currentOffX = targetOffX;
                 currentOffY = targetOffY;
@@ -391,15 +457,13 @@ int main(int argc, char* argv[]) {
             currentOffX += (targetOffX - currentOffX) * factor;
             currentOffY += (targetOffY - currentOffY) * factor;
 
-            if (currentZoom <= 1.0001f) {
-                currentZoom = 1.0f;
-                currentOffX = 0.0f;
-                currentOffY = 0.0f;
+            if (currentZoom <= fitZoom + 0.0001f) {
+                currentZoom = fitZoom;
+                currentOffX = (viewW - canvasW * currentZoom) * 0.5f;
+                currentOffY = (viewH - canvasH * currentZoom) * 0.5f;
             } else {
-                float minCurOffX = (1.0f - currentZoom) * primary.width;
-                float minCurOffY = (1.0f - currentZoom) * primary.height;
-                currentOffX = std::clamp(currentOffX, minCurOffX, 0.0f);
-                currentOffY = std::clamp(currentOffY, minCurOffY, 0.0f);
+                currentOffX = clampOffX(currentOffX, currentZoom);
+                currentOffY = clampOffY(currentOffY, currentZoom);
             }
 
             if (std::abs(currentZoom - targetZoom) < 0.0005f &&
@@ -413,16 +477,18 @@ int main(int argc, char* argv[]) {
 
         const bool spotlightActive = spotlightOn;
 
+        // The border leaves the draw color yellow, and SDL_RenderClear uses it.
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0xFF);
         SDL_RenderClear(renderer);
 
-        // 1. Render zoomed screenshot
+        // 1. Render the canvas: every monitor at its real position, black gaps included
         SDL_FRect dstRect = {
             currentOffX,
             currentOffY,
-            static_cast<float>(primary.width) * currentZoom,
-            static_cast<float>(primary.height) * currentZoom
+            canvasW * currentZoom,
+            canvasH * currentZoom
         };
-        SDL_RenderCopyF(renderer, texture, &srcRect, &dstRect);
+        SDL_RenderCopyF(renderer, texture, nullptr, &dstRect);
 
         // 2. Render lightbulb spotlight with immediate cutoff and zero lag
         if (spotlightActive) {
@@ -434,8 +500,8 @@ int main(int argc, char* argv[]) {
             const float y0 = cursorLogicalY - R;
             const float x1 = cursorLogicalX + R;
             const float y1 = cursorLogicalY + R;
-            const float W = static_cast<float>(primary.width);
-            const float H = static_cast<float>(primary.height);
+            const float W = viewW;
+            const float H = viewH;
 
             const Uint8 alphaByte = static_cast<Uint8>(MAX_DIM_ALPHA * 255.0f);
 
@@ -477,8 +543,8 @@ int main(int argc, char* argv[]) {
 
         // 3. Yellow frame so the window is immediately recognizable as an overlay
         const float BORDER_THICKNESS = 3.0f;
-        const float borderW = static_cast<float>(primary.width);
-        const float borderH = static_cast<float>(primary.height);
+        const float borderW = viewW;
+        const float borderH = viewH;
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(renderer, 0xFF, 0xDD, 0x33, 0xFF);
         const SDL_FRect borderRects[4] = {
