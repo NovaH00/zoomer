@@ -11,8 +11,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_COMPILER g++-14)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(CMAKE_EXPORT_COMPILE_COMMANDS)
-    file(CREATE_LINK
+    file(RELATIVE_PATH COMPILE_COMMANDS_LINK_TARGET
+        "${CMAKE_SOURCE_DIR}"
         "${CMAKE_BINARY_DIR}/compile_commands.json"
+    )
+    file(CREATE_LINK
+        "${COMPILE_COMMANDS_LINK_TARGET}"
         "${CMAKE_SOURCE_DIR}/compile_commands.json"
         SYMBOLIC
     )

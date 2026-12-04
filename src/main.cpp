@@ -286,6 +286,19 @@ int main(int argc, char* argv[]) {
             if (wheelDelta != 0.0f) {
                 updateLiveCursor();
 
+                // Ctrl + wheel resizes the spotlight instead of zooming
+                if ((SDL_GetModState() & KMOD_CTRL) != 0) {
+                    spotlightRadius = std::clamp(
+                        spotlightRadius + wheelDelta * 40.0f,
+                        60.0f,
+                        static_cast<float>(primary.height) * 0.7f
+                    );
+                    if (!forceSpotlightOff) {
+                        spotlightOn = true;
+                    }
+                    return;
+                }
+
                 float u = (cursorLogicalX - currentOffX) / currentZoom;
                 float v = (cursorLogicalY - currentOffY) / currentZoom;
 
@@ -461,6 +474,20 @@ int main(int argc, char* argv[]) {
             SDL_FRect spotRect = { x0, y0, 2.0f * R, 2.0f * R };
             SDL_RenderCopyF(renderer, dimMaskTexture, nullptr, &spotRect);
         }
+
+        // 3. Yellow frame so the window is immediately recognizable as an overlay
+        const float BORDER_THICKNESS = 3.0f;
+        const float borderW = static_cast<float>(primary.width);
+        const float borderH = static_cast<float>(primary.height);
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(renderer, 0xFF, 0xDD, 0x33, 0xFF);
+        const SDL_FRect borderRects[4] = {
+            { 0.0f, 0.0f, borderW, BORDER_THICKNESS },
+            { 0.0f, borderH - BORDER_THICKNESS, borderW, BORDER_THICKNESS },
+            { 0.0f, 0.0f, BORDER_THICKNESS, borderH },
+            { borderW - BORDER_THICKNESS, 0.0f, BORDER_THICKNESS, borderH },
+        };
+        SDL_RenderFillRectsF(renderer, borderRects, 4);
 
         SDL_RenderPresent(renderer);
 
