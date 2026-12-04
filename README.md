@@ -19,3 +19,7 @@ cmake --build build -j4
 - X: Clear all drawings
 - Right mouse button: Reset the view to the current screen
 - Middle mouse button: Toggle light bulb effect
+
+# TODO
+- Make right mouse button draw thing instead of split into view mode and drawing mode
+- Make double tapping space reset the view (replacing the old functionality of the right mouse button)
