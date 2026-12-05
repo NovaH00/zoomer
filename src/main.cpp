@@ -402,12 +402,13 @@ int main(int argc, char* argv[]) {
     updateLiveCursor();
 
     bool isDragging = false;
+    Uint64 lastSpacePress = 0;
+    constexpr Uint64 DOUBLE_TAP_MS = 350;
 
     // Annotation state. Points live in canvas space so drawings follow zoom/pan.
     std::vector<Drawing> drawings;
     Drawing activeDrawing;
     bool isDrawing = false;
-    bool drawMode = false;
     SDL_Cursor* arrowCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     SDL_Cursor* crosshairCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
 
@@ -471,13 +472,15 @@ int main(int argc, char* argv[]) {
         const float textW =
             static_cast<float>(stb_easy_font_width(const_cast<char*>(label.c_str()))) * textScale;
         const float glyphHeight = 8.0f * textScale;
+        const float lineHeight =
+            static_cast<float>(stb_easy_font_height(const_cast<char*>(label.c_str()))) * textScale;
 
         const float midX = (a.x + b.x) * 0.5f;
         const float midY = (a.y + b.y) * 0.5f;
         const float textX = std::clamp(midX - textW * 0.5f, 0.0f,
                                        std::max(0.0f, viewW - textW));
         const float textY = std::clamp(midY - glyphHeight * 0.5f, 0.0f,
-                                       std::max(0.0f, viewH - glyphHeight));
+                                       std::max(0.0f, viewH - lineHeight));
 
         if (len > 0.0001f) {
             const float ux = dx / len;
@@ -533,13 +536,16 @@ int main(int argc, char* argv[]) {
                 spotlightOn = false;
             } else if (ev.key.keysym.sym == SDLK_l) {
                 spotlightOn = !spotlightOn;
-            } else if (ev.key.keysym.sym == SDLK_d) {
-                drawMode = !drawMode;
-                isDrawing = false;
-                activeDrawing.points.clear();
-                SDL_Cursor* cursor = drawMode ? crosshairCursor : arrowCursor;
-                if (cursor) {
-                    SDL_SetCursor(cursor);
+            } else if (ev.key.keysym.sym == SDLK_SPACE && ev.key.repeat == 0) {
+                const Uint64 nowTicks = SDL_GetTicks64();
+                if (lastSpacePress != 0 && nowTicks - lastSpacePress <= DOUBLE_TAP_MS) {
+                    targetZoom = 1.0f;
+                    targetOffX = homeOffX;
+                    targetOffY = homeOffY;
+                    spotlightOn = false;
+                    lastSpacePress = 0;
+                } else {
+                    lastSpacePress = nowTicks;
                 }
             } else if (ev.key.keysym.sym == SDLK_x) {
                 drawings.clear();
@@ -611,7 +617,12 @@ int main(int argc, char* argv[]) {
                     spotlightOn = false;
                 }
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
-                if (drawMode) {
+                if (!isDrawing) {
+                    // Left mouse button drags around the canvas, including between screens
+                    isDragging = true;
+                }
+            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                if (!isDragging) {
                     updateLiveCursor();
                     activeDrawing.tool = (SDL_GetModState() & KMOD_SHIFT) != 0
                         ? DrawTool::Measure
@@ -623,23 +634,22 @@ int main(int argc, char* argv[]) {
                         activeDrawing.points.push_back(p);
                     }
                     isDrawing = true;
-                } else {
-                    // Left mouse button drags around the canvas, including between screens
-                    isDragging = true;
+                    if (crosshairCursor) {
+                        SDL_SetCursor(crosshairCursor);
+                    }
                 }
-            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
-                targetZoom = 1.0f;
-                targetOffX = homeOffX;
-                targetOffY = homeOffY;
-                spotlightOn = false;
             }
         } else if (ev.type == SDL_MOUSEBUTTONUP) {
             if (ev.button.button == SDL_BUTTON_LEFT) {
+                isDragging = false;
+            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                 if (isDrawing) {
                     finishStroke();
                     isDrawing = false;
                 }
-                isDragging = false;
+                if (arrowCursor) {
+                    SDL_SetCursor(arrowCursor);
+                }
             } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
                 isDragging = false;
             }
@@ -783,13 +793,13 @@ int main(int argc, char* argv[]) {
             drawDrawing(activeDrawing);
         }
 
-        // 4. Frame lets you see the mode: yellow = view, green = draw
+        // 4. Frame: yellow normally, green while drawing with the right button
         const float BORDER_THICKNESS = 3.0f;
         const float borderW = viewW;
         const float borderH = viewH;
-        const Uint8 borderR = drawMode ? 0x33 : 0xFF;
-        const Uint8 borderG = drawMode ? 0xFF : 0xDD;
-        const Uint8 borderB = drawMode ? 0x66 : 0x33;
+        const Uint8 borderR = isDrawing ? 0x33 : 0xFF;
+        const Uint8 borderG = isDrawing ? 0xFF : 0xDD;
+        const Uint8 borderB = isDrawing ? 0x66 : 0x33;
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(renderer, borderR, borderG, borderB, 0xFF);
         const SDL_FRect borderRects[4] = {
