@@ -19,3 +19,5 @@ cmake --build build -j4
 - X: Clear all drawings
 - Middle mouse button: Toggle light bulb effect
 - The frame is yellow normally and green while you draw
+
+Only one `zoomer` instance runs at a time. Starting `zoomer` again closes the current instance and opens a new one with a fresh screenshot.

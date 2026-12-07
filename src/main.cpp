@@ -6,13 +6,20 @@
 #include <X11/extensions/Xrandr.h>
 #include <gio/gio.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <print>
 #include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <vector>
 
 struct MonitorInfo {
@@ -220,8 +227,114 @@ bool captureScreenGNOME(int x, int y, int width, int height, const char* outPath
     return (success == TRUE);
 }
 
+// ---------------------------------------------------------------------------
+// Single-instance guard
+// ---------------------------------------------------------------------------
+
+namespace {
+
+volatile std::sig_atomic_t quitRequested = 0;
+
+extern "C" void onQuitSignal(int) {
+    quitRequested = 1;
+}
+
+std::string instanceLockPath() {
+    const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+    const std::string dir = (runtimeDir && runtimeDir[0] != '\0') ? runtimeDir : "/tmp";
+    return dir + "/zoomer-" + std::to_string(::getuid()) + ".lock";
+}
+
+bool writeLockPid(int fd) {
+    const std::string text = std::to_string(::getpid()) + "\n";
+    if (::ftruncate(fd, 0) != 0) {
+        return false;
+    }
+    if (::lseek(fd, 0, SEEK_SET) < 0) {
+        return false;
+    }
+    return ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+}
+
+// Returns a locked file descriptor, or -1 on failure. If another instance
+// holds the lock, this function asks it to quit and waits for it to exit.
+int acquireInstanceLock() {
+    const std::string path = instanceLockPath();
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        std::println(stderr, "Cannot open lock file {}: {}", path, std::strerror(errno));
+        return -1;
+    }
+
+    struct stat lockStat {};
+    if (::fstat(fd, &lockStat) != 0 || !S_ISREG(lockStat.st_mode) ||
+        lockStat.st_uid != ::getuid()) {
+        std::println(stderr, "Invalid lock file {}", path);
+        ::close(fd);
+        return -1;
+    }
+
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        writeLockPid(fd);
+        return fd;
+    }
+    if (errno != EWOULDBLOCK) {
+        std::println(stderr, "Cannot lock {}: {}", path, std::strerror(errno));
+        ::close(fd);
+        return -1;
+    }
+
+    char buffer[32] = {};
+    const ssize_t count = ::pread(fd, buffer, sizeof(buffer) - 1, 0);
+    pid_t otherPid = 0;
+    if (count > 0) {
+        otherPid = static_cast<pid_t>(std::strtol(buffer, nullptr, 10));
+    }
+    if (otherPid > 1) {
+        ::kill(otherPid, SIGTERM);
+    }
+
+    // Give the old instance two seconds to quit.
+    for (int i = 0; i < 40; ++i) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            writeLockPid(fd);
+            return fd;
+        }
+        ::usleep(50 * 1000);
+    }
+
+    // It did not quit. Force it out and wait one more second.
+    if (otherPid > 1) {
+        ::kill(otherPid, SIGKILL);
+    }
+    for (int i = 0; i < 20; ++i) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            writeLockPid(fd);
+            return fd;
+        }
+        ::usleep(50 * 1000);
+    }
+
+    std::println(stderr, "Another zoomer instance is still running");
+    ::close(fd);
+    return -1;
+}
+
+} // namespace
+
 int main(int argc, char* argv[]) {
     stb_easy_font_spacing(0.0f);
+
+    const int instanceLockFd = acquireInstanceLock();
+    if (instanceLockFd < 0) {
+        return 1;
+    }
+
+    // The new instance replaces the old one through SIGTERM. Quit gracefully
+    // so the window closes and the screenshot texture is released.
+    std::signal(SIGTERM, onQuitSignal);
+    std::signal(SIGINT, onQuitSignal);
+
     DesktopLayout layout = getDesktopLayout();
     const char* tmpPath = "/dev/shm/zoomer_shot.png";
 
@@ -678,6 +791,11 @@ int main(int argc, char* argv[]) {
     };
 
     while (running) {
+        if (quitRequested) {
+            running = false;
+            break;
+        }
+
         while (SDL_PollEvent(&e)) {
             processEvent(e);
         }
