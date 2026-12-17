@@ -1,6 +1,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include "stb_easy_font.h"
+#include <parseq.hpp>
 #include <SDL2/SDL.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
@@ -14,8 +15,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <memory>
 #include <print>
 #include <string>
+#include <utility>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -395,7 +398,7 @@ int main(int argc, char* argv[]) {
     );
     SDL_SetTextureScaleMode(texture, SDL_ScaleModeLinear);
     SDL_UpdateTexture(texture, nullptr, pixels, fullW * 4);
-    stbi_image_free(pixels);
+    // Keep `pixels` alive for OCR crops of the original screenshot.
 
     // 4. Create dimming mask texture: immediate sharp cutoff between clear circle and dimmed region
     const int SPOT_SIZE = 1024;
@@ -538,6 +541,107 @@ int main(int argc, char* argv[]) {
                            currentOffY + p.y * currentZoom };
     };
 
+    // OCR state. The model loads once at startup; a missing model disables OCR.
+    std::unique_ptr<parseq::PARSeq> ocrModel;
+    try {
+        parseq::RuntimeConfig ocrConfig;
+        ocrConfig.encoder_threads = 12;
+        ocrConfig.decoder_threads = 12;
+        ocrModel = std::make_unique<parseq::PARSeq>(
+            parseq::PARSeqVariant::PATCH16_224, ocrConfig
+        );
+    } catch (const std::exception& error) {
+        std::println(stderr, "OCR unavailable: {}", error.what());
+    }
+
+    bool ocrMode = false;
+    bool ocrSelecting = false;
+    SDL_FPoint ocrStart{};
+    SDL_FPoint ocrEnd{};
+    std::string statusText;
+    Uint64 statusUntil = 0;
+
+    auto setStatus = [&](std::string text, Uint64 durationMs = 2500) {
+        statusText = std::move(text);
+        statusUntil = SDL_GetTicks64() + durationMs;
+    };
+    auto cancelOcr = [&]() {
+        ocrMode = false;
+        ocrSelecting = false;
+        statusText.clear();
+        statusUntil = 0;
+        if (arrowCursor) {
+            SDL_SetCursor(arrowCursor);
+        }
+    };
+    auto clampToCanvas = [&](SDL_FPoint p) {
+        p.x = std::clamp(p.x, 0.0f, canvasW);
+        p.y = std::clamp(p.y, 0.0f, canvasH);
+        return p;
+    };
+    auto runOcr = [&](int x0, int y0, int x1, int y1) {
+        if (!ocrModel) {
+            setStatus("OCR unavailable");
+            return;
+        }
+        const int w = x1 - x0;
+        const int h = y1 - y0;
+        if (w < 2 || h < 2) {
+            setStatus("Selection too small");
+            return;
+        }
+
+        std::vector<unsigned char> crop(static_cast<std::size_t>(w) * h * 4);
+        for (int row = 0; row < h; ++row) {
+            const unsigned char* src = pixels +
+                ((static_cast<std::size_t>(y0 + row) * fullW + x0) * 4);
+            std::memcpy(crop.data() + static_cast<std::size_t>(row) * w * 4, src,
+                        static_cast<std::size_t>(w) * 4);
+        }
+
+        try {
+            parseq::Image image(w, h, 4, std::move(crop));
+            parseq::PredictionResult result = ocrModel->predict(image);
+            if (result.text.empty()) {
+                setStatus("No text found");
+                return;
+            }
+            std::println("OCR: {}", result.text);
+            if (SDL_SetClipboardText(result.text.c_str()) != 0) {
+                setStatus("Clipboard error");
+                return;
+            }
+            std::string preview = result.text;
+            for (char& c : preview) {
+                if (c == '\n' || c == '\r') c = ' ';
+            }
+            if (preview.size() > 60) {
+                preview = preview.substr(0, 57) + "...";
+            }
+            setStatus(std::format("Copied: {}", preview));
+        } catch (const std::exception& error) {
+            std::println(stderr, "OCR failed: {}", error.what());
+            setStatus("OCR failed");
+        }
+    };
+    auto runOcrSelection = [&]() {
+        const float minX = std::clamp(std::min(ocrStart.x, ocrEnd.x), 0.0f, canvasW);
+        const float maxX = std::clamp(std::max(ocrStart.x, ocrEnd.x), 0.0f, canvasW);
+        const float minY = std::clamp(std::min(ocrStart.y, ocrEnd.y), 0.0f, canvasH);
+        const float maxY = std::clamp(std::max(ocrStart.y, ocrEnd.y), 0.0f, canvasH);
+        const float scaleX = static_cast<float>(fullW) / canvasW;
+        const float scaleY = static_cast<float>(fullH) / canvasH;
+        const int x0 = std::clamp(static_cast<int>(std::lround(minX * scaleX)),
+                                  0, fullW - 1);
+        const int y0 = std::clamp(static_cast<int>(std::lround(minY * scaleY)),
+                                  0, fullH - 1);
+        const int x1 = std::clamp(static_cast<int>(std::lround(maxX * scaleX)),
+                                  x0 + 1, fullW);
+        const int y1 = std::clamp(static_cast<int>(std::lround(maxY * scaleY)),
+                                  y0 + 1, fullH);
+        runOcr(x0, y0, x1, y1);
+    };
+
     auto finishStroke = [&]() {
         if (activeDrawing.tool == DrawTool::Measure) {
             if (activeDrawing.points.size() >= 2) {
@@ -639,8 +743,34 @@ int main(int argc, char* argv[]) {
         if (ev.type == SDL_QUIT) {
             running = false;
         } else if (ev.type == SDL_KEYDOWN) {
-            if (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_q) {
+            if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                if (ocrMode) {
+                    cancelOcr();
+                } else {
+                    running = false;
+                }
+            } else if (ocrMode) {
+                if (ev.key.keysym.sym == SDLK_o && ev.key.repeat == 0) {
+                    cancelOcr();
+                }
+            } else if (ev.key.keysym.sym == SDLK_q) {
                 running = false;
+            } else if (ev.key.keysym.sym == SDLK_o && ev.key.repeat == 0) {
+                if (!ocrModel) {
+                    setStatus("OCR unavailable");
+                } else if (!isDrawing && !isDragging) {
+                    // Freeze the current view so selection maps cleanly to canvas pixels.
+                    currentZoom = targetZoom;
+                    currentOffX = targetOffX;
+                    currentOffY = targetOffY;
+                    spotlightOn = false;
+                    ocrMode = true;
+                    ocrSelecting = false;
+                    setStatus("Drag to select text", 1800);
+                    if (crosshairCursor) {
+                        SDL_SetCursor(crosshairCursor);
+                    }
+                }
             } else if (ev.key.keysym.sym == SDLK_r || ev.key.keysym.sym == SDLK_0 ||
                        ev.key.keysym.sym == SDLK_BACKSPACE) {
                 targetZoom = 1.0f;
@@ -675,6 +805,9 @@ int main(int argc, char* argv[]) {
                 spotlightRadius = std::min(viewH * 0.7f, spotlightRadius + 20.0f);
             }
         } else if (ev.type == SDL_MOUSEWHEEL) {
+            if (ocrMode) {
+                return;
+            }
             float wheelDelta = (ev.wheel.preciseY != 0.0f) ? ev.wheel.preciseY
                                                            : static_cast<float>(ev.wheel.y);
             if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
@@ -722,6 +855,17 @@ int main(int argc, char* argv[]) {
                 }
             }
         } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+            if (ocrMode) {
+                if (ev.button.button == SDL_BUTTON_LEFT && !ocrSelecting) {
+                    updateLiveCursor();
+                    const SDL_FPoint p =
+                        clampToCanvas(screenToWorld(cursorLogicalX, cursorLogicalY));
+                    ocrStart = p;
+                    ocrEnd = p;
+                    ocrSelecting = true;
+                }
+                return;
+            }
             if (ev.button.button == SDL_BUTTON_MIDDLE) {
                 forceSpotlightOff = !forceSpotlightOff;
                 if (!forceSpotlightOff) {
@@ -753,6 +897,19 @@ int main(int argc, char* argv[]) {
                 }
             }
         } else if (ev.type == SDL_MOUSEBUTTONUP) {
+            if (ocrMode) {
+                if (ev.button.button == SDL_BUTTON_LEFT && ocrSelecting) {
+                    updateLiveCursor();
+                    ocrEnd = clampToCanvas(screenToWorld(cursorLogicalX, cursorLogicalY));
+                    ocrSelecting = false;
+                    ocrMode = false;
+                    if (arrowCursor) {
+                        SDL_SetCursor(arrowCursor);
+                    }
+                    runOcrSelection();
+                }
+                return;
+            }
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 isDragging = false;
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
@@ -768,6 +925,12 @@ int main(int argc, char* argv[]) {
             }
         } else if (ev.type == SDL_MOUSEMOTION) {
             updateLiveCursor();
+            if (ocrMode) {
+                if (ocrSelecting) {
+                    ocrEnd = clampToCanvas(screenToWorld(cursorLogicalX, cursorLogicalY));
+                }
+                return;
+            }
             if (isDrawing) {
                 const SDL_FPoint p = screenToWorld(cursorLogicalX, cursorLogicalY);
                 if (activeDrawing.tool == DrawTool::Measure) {
@@ -911,13 +1074,75 @@ int main(int argc, char* argv[]) {
             drawDrawing(activeDrawing);
         }
 
-        // 4. Frame: yellow normally, green while drawing with the right button
+        // 4. OCR selection overlay, above annotations
+        if (ocrMode && ocrSelecting) {
+            const float minX = std::min(ocrStart.x, ocrEnd.x);
+            const float maxX = std::max(ocrStart.x, ocrEnd.x);
+            const float minY = std::min(ocrStart.y, ocrEnd.y);
+            const float maxY = std::max(ocrStart.y, ocrEnd.y);
+            const SDL_FPoint a = worldToScreen({ minX, minY });
+            const SDL_FPoint b = worldToScreen({ maxX, maxY });
+            const SDL_FRect sel = { a.x, a.y, b.x - a.x, b.y - a.y };
+
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(renderer, 0x33, 0xCC, 0xFF, 48);
+            SDL_RenderFillRectF(renderer, &sel);
+
+            if (sel.w >= 1.0f && sel.h >= 1.0f) {
+                SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+                SDL_SetRenderDrawColor(renderer, 0x33, 0xCC, 0xFF, 0xFF);
+                const float T = 2.0f;
+                const SDL_FRect selBorder[4] = {
+                    { sel.x, sel.y, sel.w, T },
+                    { sel.x, sel.y + sel.h - T, sel.w, T },
+                    { sel.x, sel.y, T, sel.h },
+                    { sel.x + sel.w - T, sel.y, T, sel.h },
+                };
+                SDL_RenderFillRectsF(renderer, selBorder, 4);
+
+                const std::string sizeLabel = std::format(
+                    "{} x {}", std::lround(maxX - minX), std::lround(maxY - minY)
+                );
+                const float textScale = 2.0f;
+                const float textW = static_cast<float>(
+                    stb_easy_font_width(const_cast<char*>(sizeLabel.c_str()))) * textScale;
+                const float lineHeight = static_cast<float>(
+                    stb_easy_font_height(const_cast<char*>(sizeLabel.c_str()))) * textScale;
+                const float textX = std::clamp(
+                    sel.x, 0.0f, std::max(0.0f, viewW - textW));
+                float textY = sel.y - lineHeight - 6.0f;
+                if (textY < 0.0f) {
+                    textY = std::min(sel.y + 6.0f,
+                                     std::max(0.0f, viewH - lineHeight));
+                }
+
+                SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(renderer, 0, 0, 0, 170);
+                const SDL_FRect labelBg = {
+                    textX - 4.0f, textY - 2.0f, textW + 8.0f, lineHeight + 4.0f
+                };
+                SDL_RenderFillRectF(renderer, &labelBg);
+                drawTextScaled(renderer, textX, textY, sizeLabel.c_str(),
+                               { 255, 255, 255, 255 }, textScale);
+            }
+        }
+
+        // 5. Frame: yellow normally, green while drawing, cyan during OCR selection
         const float BORDER_THICKNESS = 3.0f;
         const float borderW = viewW;
         const float borderH = viewH;
-        const Uint8 borderR = isDrawing ? 0x33 : 0xFF;
-        const Uint8 borderG = isDrawing ? 0xFF : 0xDD;
-        const Uint8 borderB = isDrawing ? 0x66 : 0x33;
+        Uint8 borderR = 0xFF;
+        Uint8 borderG = 0xDD;
+        Uint8 borderB = 0x33;
+        if (ocrMode) {
+            borderR = 0x33;
+            borderG = 0xCC;
+            borderB = 0xFF;
+        } else if (isDrawing) {
+            borderR = 0x33;
+            borderG = 0xFF;
+            borderB = 0x66;
+        }
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(renderer, borderR, borderG, borderB, 0xFF);
         const SDL_FRect borderRects[4] = {
@@ -927,6 +1152,25 @@ int main(int argc, char* argv[]) {
             { borderW - BORDER_THICKNESS, 0.0f, BORDER_THICKNESS, borderH },
         };
         SDL_RenderFillRectsF(renderer, borderRects, 4);
+
+        // 6. Status message after OCR
+        if (!statusText.empty() && SDL_GetTicks64() < statusUntil) {
+            const float textScale = 2.0f;
+            const float textW = static_cast<float>(
+                stb_easy_font_width(const_cast<char*>(statusText.c_str()))) * textScale;
+            const float lineHeight = static_cast<float>(
+                stb_easy_font_height(const_cast<char*>(statusText.c_str()))) * textScale;
+            const float textX = std::max(0.0f, (viewW - textW) * 0.5f);
+            const float textY = std::max(0.0f, viewH - lineHeight - 28.0f);
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 180);
+            const SDL_FRect bg = {
+                textX - 8.0f, textY - 4.0f, textW + 16.0f, lineHeight + 8.0f
+            };
+            SDL_RenderFillRectF(renderer, &bg);
+            drawTextScaled(renderer, textX, textY, statusText.c_str(),
+                           { 255, 255, 255, 255 }, textScale);
+        }
 
         SDL_RenderPresent(renderer);
 
@@ -948,5 +1192,6 @@ int main(int argc, char* argv[]) {
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    stbi_image_free(pixels);
     return 0;
 }

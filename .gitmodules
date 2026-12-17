@@ -1,0 +1,3 @@
+[submodule "thirdparty/parseq.cpp"]
+	path = thirdparty/parseq.cpp
+	url = git@github.com:NovaH00/parseq.cpp.git

@@ -8,6 +8,14 @@ cmake -S . -B build
 cmake --build build -j4
 ```
 
+The default build has no build type, so it is unoptimized.
+
+## Release
+```shell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+
+```
 # Control
 - Scroll wheel: Zoom in/out (zoom fully out to see all screens)
 - Ctrl + Scroll wheel: Increase/decrease the spotlight size
@@ -18,6 +26,7 @@ cmake --build build -j4
 - Ctrl + Z: Undo the last drawing
 - X: Clear all drawings
 - Middle mouse button: Toggle light bulb effect
-- The frame is yellow normally and green while you draw
+- O: Start OCR rectangle selection. Drag over text to copy the recognized text to the clipboard. Esc cancels.
+- The frame is yellow normally, green while you draw, and cyan during OCR selection
 
 Only one `zoomer` instance runs at a time. Starting `zoomer` again closes the current instance and opens a new one with a fresh screenshot.
