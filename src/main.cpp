@@ -121,6 +121,14 @@ struct OcrOverlayLine {
     std::array<SDL_FPoint, 4> quad{};  // TL, TR, BR, BL
     std::vector<std::string> chars;    // selectable units (UTF-8 aware)
     std::string text;
+    std::string display;               // ASCII text drawn by stb_easy_font
+    std::vector<float> charBounds;     // normalized x edges, size chars+1
+};
+
+struct OcrTextLayout {
+    SDL_FRect boxRect{};   // screen-space bounding box of the OCR quad
+    SDL_FRect textRect{};  // screen-space rect where display text is drawn
+    float scale = 1.0f;
 };
 
 static std::vector<std::string> splitUtf8Chars(const std::string& text) {
@@ -149,6 +157,30 @@ static std::string ocrDisplayText(const OcrOverlayLine& line) {
         }
     }
     return display;
+}
+
+static std::vector<float> buildCharBounds(const std::string& display) {
+    std::vector<float> bounds;
+    bounds.reserve(display.size() + 1);
+    bounds.push_back(0.0f);
+    float total = 0.0f;
+    for (char c : display) {
+        char single[2] = { c, '\0' };
+        total += static_cast<float>(stb_easy_font_width(single));
+        bounds.push_back(total);
+    }
+    if (total <= 0.0f) {
+        const int count = static_cast<int>(display.size());
+        bounds.clear();
+        for (int i = 0; i <= count; ++i) {
+            bounds.push_back(static_cast<float>(i) / static_cast<float>(std::max(1, count)));
+        }
+    } else {
+        for (float& b : bounds) {
+            b /= total;
+        }
+    }
+    return bounds;
 }
 
 // Draw a thick line as two triangles. Uses SDL_RenderGeometry, no extra deps.
@@ -686,82 +718,113 @@ int main(int argc, char* argv[]) {
         return p;
     };
 
-    auto interpolateQuad = [](const std::array<SDL_FPoint, 4>& q, float u, float v) {
-        const SDL_FPoint top{
-            q[0].x + (q[1].x - q[0].x) * u,
-            q[0].y + (q[1].y - q[0].y) * u
+    auto computeOcrTextLayout = [&](const OcrOverlayLine& line) -> OcrTextLayout {
+        SDL_FPoint screenQuad[4];
+        for (int k = 0; k < 4; ++k) {
+            screenQuad[k] = worldToScreen(line.quad[k]);
+        }
+        float minX = screenQuad[0].x;
+        float minY = screenQuad[0].y;
+        float maxX = screenQuad[0].x;
+        float maxY = screenQuad[0].y;
+        for (int k = 1; k < 4; ++k) {
+            minX = std::min(minX, screenQuad[k].x);
+            minY = std::min(minY, screenQuad[k].y);
+            maxX = std::max(maxX, screenQuad[k].x);
+            maxY = std::max(maxY, screenQuad[k].y);
+        }
+
+        OcrTextLayout layout;
+        layout.boxRect = SDL_FRect{ minX, minY, maxX - minX, maxY - minY };
+        layout.textRect = layout.boxRect;
+
+        if (line.display.empty()) {
+            layout.textRect.w = 0.0f;
+            layout.textRect.h = 0.0f;
+            return layout;
+        }
+
+        const int baseW = stb_easy_font_width(
+            const_cast<char*>(line.display.c_str()));
+        const int baseH = stb_easy_font_height(
+            const_cast<char*>(line.display.c_str()));
+        if (baseW <= 0 || baseH <= 0) {
+            layout.textRect.w = 0.0f;
+            layout.textRect.h = 0.0f;
+            return layout;
+        }
+
+        const float maxScaleW =
+            layout.boxRect.w * 0.92f / static_cast<float>(baseW);
+        const float maxScaleH =
+            layout.boxRect.h * 0.72f / 8.0f;
+        layout.scale = std::clamp(
+            std::min(maxScaleW, maxScaleH), 0.5f, 4.0f);
+        const float textW = static_cast<float>(baseW) * layout.scale;
+        const float lineH = static_cast<float>(baseH) * layout.scale;
+        layout.textRect = SDL_FRect{
+            layout.boxRect.x + (layout.boxRect.w - textW) * 0.5f,
+            layout.boxRect.y + (layout.boxRect.h - lineH) * 0.5f,
+            textW,
+            lineH
         };
-        const SDL_FPoint bottom{
-            q[3].x + (q[2].x - q[3].x) * u,
-            q[3].y + (q[2].y - q[3].y) * u
-        };
-        return SDL_FPoint{
-            top.x + (bottom.x - top.x) * v,
-            top.y + (bottom.y - top.y) * v
-        };
+        return layout;
     };
-    auto quadLocalCoords = [](const std::array<SDL_FPoint, 4>& q, SDL_FPoint p,
-                              float& u, float& v) {
-        const float ax = q[1].x - q[0].x;
-        const float ay = q[1].y - q[0].y;
-        const float bx = q[3].x - q[0].x;
-        const float by = q[3].y - q[0].y;
-        const float px = p.x - q[0].x;
-        const float py = p.y - q[0].y;
-        const float det = ax * by - ay * bx;
-        if (std::abs(det) < 1e-6f) return false;
-        u = (px * by - py * bx) / det;
-        v = (ax * py - ay * px) / det;
-        return true;
-    };
-    auto findOcrLine = [&](SDL_FPoint canvasPoint, int& lineIdx, int& charIdx,
+
+    auto findOcrLine = [&](SDL_FPoint screenPoint, int& lineIdx, int& charIdx,
                            bool allowNearest) {
         if (ocrOverlay.empty()) return false;
 
-        auto assignChar = [&](int index, float u) {
-            const int count = static_cast<int>(ocrOverlay[index].chars.size());
+        auto assignChar = [&](int index, float screenX) {
+            const OcrOverlayLine& line = ocrOverlay[index];
+            const int count = static_cast<int>(line.chars.size());
             if (count <= 0) return;
+            const OcrTextLayout layout = computeOcrTextLayout(line);
+            const float width = std::max(layout.textRect.w, 1e-4f);
+            const float u = std::clamp(
+                (screenX - layout.textRect.x) / width, 0.0f, 0.999999f);
             lineIdx = index;
-            charIdx = std::clamp(
-                static_cast<int>(std::floor(std::clamp(u, 0.0f, 0.999999f) * count)),
-                0, count - 1);
+            if (static_cast<int>(line.charBounds.size()) == count + 1) {
+                auto it = std::upper_bound(
+                    line.charBounds.begin(), line.charBounds.end(), u);
+                int idx = static_cast<int>(it - line.charBounds.begin()) - 1;
+                charIdx = std::clamp(idx, 0, count - 1);
+            } else {
+                charIdx = std::clamp(
+                    static_cast<int>(std::floor(u * count)), 0, count - 1);
+            }
         };
 
         for (int i = 0; i < static_cast<int>(ocrOverlay.size()); ++i) {
             if (ocrOverlay[i].chars.empty()) continue;
-            float u = 0.0f;
-            float v = 0.0f;
-            if (!quadLocalCoords(ocrOverlay[i].quad, canvasPoint, u, v)) continue;
-            if (u >= -0.02f && u <= 1.02f && v >= -0.02f && v <= 1.02f) {
-                assignChar(i, u);
+            const OcrTextLayout layout = computeOcrTextLayout(ocrOverlay[i]);
+            const SDL_FRect& box = layout.boxRect;
+            if (screenPoint.x >= box.x && screenPoint.x <= box.x + box.w &&
+                screenPoint.y >= box.y && screenPoint.y <= box.y + box.h) {
+                assignChar(i, screenPoint.x);
                 return true;
             }
         }
         if (!allowNearest) return false;
 
         int bestLine = -1;
-        float bestU = 0.0f;
         float bestDist = 1e30f;
         for (int i = 0; i < static_cast<int>(ocrOverlay.size()); ++i) {
             if (ocrOverlay[i].chars.empty()) continue;
-            float u = 0.0f;
-            float v = 0.0f;
-            if (!quadLocalCoords(ocrOverlay[i].quad, canvasPoint, u, v)) continue;
-            const float clampedU = std::clamp(u, 0.0f, 1.0f);
-            const float clampedV = std::clamp(v, 0.0f, 1.0f);
-            const SDL_FPoint nearest = interpolateQuad(
-                ocrOverlay[i].quad, clampedU, clampedV);
-            const float dx = nearest.x - canvasPoint.x;
-            const float dy = nearest.y - canvasPoint.y;
+            const OcrTextLayout layout = computeOcrTextLayout(ocrOverlay[i]);
+            const SDL_FRect& box = layout.boxRect;
+            const float nearestX = std::clamp(screenPoint.x, box.x, box.x + box.w);
+            const float nearestY = std::clamp(screenPoint.y, box.y, box.y + box.h);
+            const float dx = nearestX - screenPoint.x;
+            const float dy = nearestY - screenPoint.y;
             const float dist = dx * dx + dy * dy;
             if (dist < bestDist) {
                 bestDist = dist;
                 bestLine = i;
-                bestU = clampedU;
             }
         }
         if (bestLine < 0) return false;
-        assignChar(bestLine, bestU);
+        assignChar(bestLine, screenPoint.x);
         return true;
     };
     auto normalizedOcrSelection = [&](int& startLine, int& startChar,
@@ -880,6 +943,8 @@ int main(int argc, char* argv[]) {
                 if (overlay.chars.empty()) {
                     overlay.chars = splitUtf8Chars(line.text);
                 }
+                overlay.display = ocrDisplayText(overlay);
+                overlay.charBounds = buildCharBounds(overlay.display);
                 ocrOverlay.push_back(std::move(overlay));
             }
 
@@ -1156,12 +1221,11 @@ int main(int argc, char* argv[]) {
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
                 if (!isDrawing) {
                     updateLiveCursor();
-                    const SDL_FPoint canvasPoint =
-                        screenToWorld(cursorLogicalX, cursorLogicalY);
+                    const SDL_FPoint screenPoint{ cursorLogicalX, cursorLogicalY };
                     int hitLine = -1;
                     int hitChar = 0;
                     if (!ocrOverlay.empty() &&
-                        findOcrLine(canvasPoint, hitLine, hitChar, false)) {
+                        findOcrLine(screenPoint, hitLine, hitChar, false)) {
                         ocrHasSelection = true;
                         ocrTextSelecting = true;
                         ocrSelectionDragged = false;
@@ -1254,11 +1318,10 @@ int main(int argc, char* argv[]) {
                 return;
             }
             if (ocrTextSelecting) {
-                const SDL_FPoint canvasPoint =
-                    screenToWorld(cursorLogicalX, cursorLogicalY);
+                const SDL_FPoint screenPoint{ cursorLogicalX, cursorLogicalY };
                 int hitLine = -1;
                 int hitChar = 0;
-                if (findOcrLine(canvasPoint, hitLine, hitChar, true)) {
+                if (findOcrLine(screenPoint, hitLine, hitChar, true)) {
                     if (hitLine != ocrSelCurrentLine ||
                         hitChar != ocrSelCurrentChar) {
                         ocrSelCurrentLine = hitLine;
@@ -1287,11 +1350,10 @@ int main(int argc, char* argv[]) {
                 currentOffX = targetOffX;
                 currentOffY = targetOffY;
             } else if (!ocrOverlay.empty()) {
-                const SDL_FPoint canvasPoint =
-                    screenToWorld(cursorLogicalX, cursorLogicalY);
+                const SDL_FPoint screenPoint{ cursorLogicalX, cursorLogicalY };
                 int hitLine = -1;
                 int hitChar = 0;
-                ocrHoverLine = findOcrLine(canvasPoint, hitLine, hitChar, false)
+                ocrHoverLine = findOcrLine(screenPoint, hitLine, hitChar, false)
                     ? hitLine : -1;
                 if (ocrHoverLine >= 0) {
                     if (ibeamCursor) SDL_SetCursor(ibeamCursor);
@@ -1441,77 +1503,45 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
             for (int li = 0; li < static_cast<int>(ocrOverlay.size()); ++li) {
                 const OcrOverlayLine& line = ocrOverlay[li];
+                const OcrTextLayout layout = computeOcrTextLayout(line);
                 SDL_FPoint screenQuad[4];
                 for (int k = 0; k < 4; ++k) {
                     screenQuad[k] = worldToScreen(line.quad[k]);
                 }
-                float minX = screenQuad[0].x;
-                float minY = screenQuad[0].y;
-                float maxX = screenQuad[0].x;
-                float maxY = screenQuad[0].y;
-                for (int k = 1; k < 4; ++k) {
-                    minX = std::min(minX, screenQuad[k].x);
-                    minY = std::min(minY, screenQuad[k].y);
-                    maxX = std::max(maxX, screenQuad[k].x);
-                    maxY = std::max(maxY, screenQuad[k].y);
-                }
-                const SDL_FRect boxRect{ minX, minY, maxX - minX, maxY - minY };
 
                 // Solid black backing behind the recognized overlay text.
                 SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-                SDL_RenderFillRectF(renderer, &boxRect);
+                SDL_RenderFillRectF(renderer, &layout.boxRect);
 
-                // Highlight selected characters.
+                // Highlight selected characters using the same layout that is
+                // used for text drawing and mouse hit testing.
                 const int charCount = static_cast<int>(line.chars.size());
-                if (ocrHasSelection && charCount > 0) {
-                    const SDL_Color selectColor{ 0x33, 0x99, 0xFF, 130 };
+                if (ocrHasSelection && charCount > 0 &&
+                    static_cast<int>(line.charBounds.size()) == charCount + 1) {
+                    const SDL_Color selectColor{ 0x33, 0x99, 0xFF, 150 };
                     for (int ci = 0; ci < charCount; ++ci) {
                         if (!isOcrCharSelected(li, ci)) continue;
-                        const float u0 = static_cast<float>(ci) /
-                                         static_cast<float>(charCount);
-                        const float u1 = static_cast<float>(ci + 1) /
-                                         static_cast<float>(charCount);
-                        const SDL_FPoint q0 = worldToScreen(
-                            interpolateQuad(line.quad, u0, 0.0f));
-                        const SDL_FPoint q1 = worldToScreen(
-                            interpolateQuad(line.quad, u1, 0.0f));
-                        const SDL_FPoint q2 = worldToScreen(
-                            interpolateQuad(line.quad, u1, 1.0f));
-                        const SDL_FPoint q3 = worldToScreen(
-                            interpolateQuad(line.quad, u0, 1.0f));
-                        const SDL_Vertex verts[6] = {
-                            { q0, selectColor, { 0.0f, 0.0f } },
-                            { q1, selectColor, { 0.0f, 0.0f } },
-                            { q2, selectColor, { 0.0f, 0.0f } },
-                            { q0, selectColor, { 0.0f, 0.0f } },
-                            { q2, selectColor, { 0.0f, 0.0f } },
-                            { q3, selectColor, { 0.0f, 0.0f } },
+                        const float x0 = layout.textRect.x +
+                            line.charBounds[ci] * layout.textRect.w;
+                        const float x1 = layout.textRect.x +
+                            line.charBounds[ci + 1] * layout.textRect.w;
+                        const SDL_FRect cell{
+                            x0, layout.textRect.y,
+                            std::max(1.0f, x1 - x0), layout.textRect.h
                         };
-                        SDL_RenderGeometry(renderer, nullptr, verts, 6, nullptr, 0);
+                        SDL_SetRenderDrawColor(
+                            renderer, selectColor.r, selectColor.g,
+                            selectColor.b, selectColor.a);
+                        SDL_RenderFillRectF(renderer, &cell);
                     }
                 }
 
                 // Render the recognized text on top of the region.
-                const std::string display = ocrDisplayText(line);
-                if (!display.empty()) {
-                    const int baseW = stb_easy_font_width(
-                        const_cast<char*>(display.c_str()));
-                    const int baseH = stb_easy_font_height(
-                        const_cast<char*>(display.c_str()));
-                    if (baseW > 0 && baseH > 0) {
-                        const float maxScaleW =
-                            boxRect.w * 0.92f / static_cast<float>(baseW);
-                        const float maxScaleH =
-                            boxRect.h * 0.72f / 8.0f;
-                        const float scale = std::clamp(
-                            std::min(maxScaleW, maxScaleH), 0.5f, 4.0f);
-                        const float textW = static_cast<float>(baseW) * scale;
-                        const float lineH = static_cast<float>(baseH) * scale;
-                        const float tx = boxRect.x + (boxRect.w - textW) * 0.5f;
-                        const float ty = boxRect.y + (boxRect.h - lineH) * 0.5f;
-                        drawTextScaled(renderer, tx, ty, display.c_str(),
-                                       { 240, 250, 255, 255 }, scale);
-                    }
+                if (!line.display.empty() && layout.textRect.w > 0.0f &&
+                    layout.textRect.h > 0.0f) {
+                    drawTextScaled(renderer, layout.textRect.x,
+                                   layout.textRect.y, line.display.c_str(),
+                                   { 240, 250, 255, 255 }, layout.scale);
                 }
 
                 const SDL_Color borderColor = (li == ocrHoverLine)
