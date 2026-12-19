@@ -1,29 +1,31 @@
+#include <memory>
 #include <print>
-#include <string>
 
-#include <parseq.hpp>
-#include <image/image.hpp>
+#include <opencv2/imgcodecs.hpp>
 
-
-void test_parseq() {
-
-}
+#include <ocr_pipeline/ocr_pipeline.hpp>
+#include <text_detection/pp_ocrv6.hpp>
+#include <text_recognition/pp_ocrv6.hpp>
 
 int main() {
-    parseq::RuntimeConfig config;
-    config.encoder_threads = 12;
-    config.decoder_threads = 12;
-    auto model = parseq::PARSeq(
-        parseq::PARSeqVariant::PATCH16_224,
-        config
+    cv::Mat image = cv::imread("word.png");
+    if (image.empty()) {
+        std::println(stderr, "Failed to read word.png");
+        return 1;
+    }
+
+    ppcpp::OcrPipeline pipeline(
+        std::make_unique<ppcpp::PPOCRv6TextDetection>(
+            ppcpp::PPOCRv6TDVariant::SMALL
+        ),
+        std::make_unique<ppcpp::PPOCRv6TextRecognition>(
+            ppcpp::PPOCRv6TRVariant::SMALL
+        )
     );
 
-    parseq::Image img("word.png");
-    // Alternatively, Image can be constructed
-    // from vector<unsigned char> or const unsigned char*
-    // so it's easy to manipulate in memory without save
-    // to the filesystem
-    auto result = model.predict(img);
-    std::println("{}", result.text);
+    const ppcpp::OcrResult result = pipeline.predict(image);
+    for (const ppcpp::OcrLine& line : result.lines) {
+        std::println("{}", line.text);
+    }
     return 0;
 }

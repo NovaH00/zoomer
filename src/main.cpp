@@ -1,13 +1,19 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include "stb_easy_font.h"
-#include <parseq.hpp>
+#include <ocr_pipeline/ocr_pipeline.hpp>
+#include <text_detection/pp_ocrv6.hpp>
+#include <text_recognition/pp_ocrv6.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 #include <SDL2/SDL.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
 #include <gio/gio.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -15,6 +21,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <future>
 #include <memory>
 #include <print>
 #include <string>
@@ -108,6 +115,41 @@ struct Drawing {
     DrawTool tool = DrawTool::Pen;
     std::vector<SDL_FPoint> points;  // canvas (screenshot) pixels
 };
+
+// Recognized text line overlaid on the screenshot in canvas coordinates.
+struct OcrOverlayLine {
+    std::array<SDL_FPoint, 4> quad{};  // TL, TR, BR, BL
+    std::vector<std::string> chars;    // selectable units (UTF-8 aware)
+    std::string text;
+};
+
+static std::vector<std::string> splitUtf8Chars(const std::string& text) {
+    std::vector<std::string> chars;
+    for (std::size_t i = 0; i < text.size();) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::size_t len = 1;
+        if ((lead & 0xE0) == 0xC0) len = 2;
+        else if ((lead & 0xF0) == 0xE0) len = 3;
+        else if ((lead & 0xF8) == 0xF0) len = 4;
+        if (i + len > text.size()) len = 1;
+        chars.push_back(text.substr(i, len));
+        i += len;
+    }
+    return chars;
+}
+
+static std::string ocrDisplayText(const OcrOverlayLine& line) {
+    std::string display;
+    display.reserve(line.chars.size());
+    for (const std::string& ch : line.chars) {
+        if (ch.size() == 1 && ch[0] >= 0x20 && ch[0] < 0x7F) {
+            display.push_back(ch[0]);
+        } else {
+            display.push_back('?');
+        }
+    }
+    return display;
+}
 
 // Draw a thick line as two triangles. Uses SDL_RenderGeometry, no extra deps.
 static void drawThickLine(SDL_Renderer* renderer, float x0, float y0, float x1, float y1,
@@ -541,26 +583,75 @@ int main(int argc, char* argv[]) {
                            currentOffY + p.y * currentZoom };
     };
 
-    // OCR state. The model loads once at startup; a missing model disables OCR.
-    std::unique_ptr<parseq::PARSeq> ocrModel;
+    // OCR state. Load the models in the background so the window stays snappy
+    // at startup; a missing model simply disables OCR.
+    std::unique_ptr<ppcpp::OcrPipeline> ocrPipeline;
+    std::future<std::unique_ptr<ppcpp::OcrPipeline>> ocrLoadFuture;
+    bool ocrLoadDone = false;
+    bool pendingOcrStart = false;
     try {
-        parseq::RuntimeConfig ocrConfig;
-        ocrConfig.encoder_threads = 12;
-        ocrConfig.decoder_threads = 12;
-        ocrModel = std::make_unique<parseq::PARSeq>(
-            parseq::PARSeqVariant::PATCH16_224, ocrConfig
-        );
+        ocrLoadFuture = std::async(std::launch::async, []() {
+            // Keep ppcpp's default thread counts: more threads made model
+            // initialization and the recognizer noticeably slower.
+            const ppcpp::ModelConfig modelConfig;
+            const ppcpp::OcrPipelineConfig pipelineConfig;
+            return std::make_unique<ppcpp::OcrPipeline>(
+                std::make_unique<ppcpp::PPOCRv6TextDetection>(
+                    ppcpp::PPOCRv6TDVariant::SMALL, modelConfig),
+                std::make_unique<ppcpp::PPOCRv6TextRecognition>(
+                    ppcpp::PPOCRv6TRVariant::SMALL, modelConfig),
+                pipelineConfig
+            );
+        });
     } catch (const std::exception& error) {
+        ocrLoadDone = true;
         std::println(stderr, "OCR unavailable: {}", error.what());
     }
+
+    auto pollOcrLoad = [&]() -> bool {
+        if (ocrLoadDone) return ocrPipeline != nullptr;
+        if (!ocrLoadFuture.valid() ||
+            ocrLoadFuture.wait_for(std::chrono::milliseconds(0)) !=
+                std::future_status::ready) {
+            return false;
+        }
+        try {
+            ocrPipeline = ocrLoadFuture.get();
+        } catch (const std::exception& error) {
+            ocrPipeline.reset();
+            std::println(stderr, "OCR unavailable: {}", error.what());
+        }
+        ocrLoadDone = true;
+        return ocrPipeline != nullptr;
+    };
 
     bool ocrMode = false;
     bool ocrSelecting = false;
     SDL_FPoint ocrStart{};
     SDL_FPoint ocrEnd{};
+    std::vector<OcrOverlayLine> ocrOverlay;
+    bool ocrTextSelecting = false;
+    bool ocrSelectionDragged = false;
+    bool ocrHasSelection = false;
+    int ocrSelAnchorLine = 0;
+    int ocrSelAnchorChar = 0;
+    int ocrSelCurrentLine = 0;
+    int ocrSelCurrentChar = 0;
+    int ocrHoverLine = -1;
+    SDL_Cursor* ibeamCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
     std::string statusText;
     Uint64 statusUntil = 0;
 
+    auto clearOcrSelection = [&]() {
+        ocrHasSelection = false;
+        ocrTextSelecting = false;
+        ocrSelectionDragged = false;
+        ocrHoverLine = -1;
+    };
+    auto clearOcrOverlay = [&]() {
+        ocrOverlay.clear();
+        clearOcrSelection();
+    };
     auto setStatus = [&](std::string text, Uint64 durationMs = 2500) {
         statusText = std::move(text);
         statusUntil = SDL_GetTicks64() + durationMs;
@@ -568,10 +659,25 @@ int main(int argc, char* argv[]) {
     auto cancelOcr = [&]() {
         ocrMode = false;
         ocrSelecting = false;
+        clearOcrOverlay();
         statusText.clear();
         statusUntil = 0;
         if (arrowCursor) {
             SDL_SetCursor(arrowCursor);
+        }
+    };
+    auto beginOcrSelection = [&]() {
+        // Freeze the current view so selection maps cleanly to canvas pixels.
+        currentZoom = targetZoom;
+        currentOffX = targetOffX;
+        currentOffY = targetOffY;
+        spotlightOn = false;
+        clearOcrOverlay();
+        ocrMode = true;
+        ocrSelecting = false;
+        setStatus("Drag to select text", 1800);
+        if (crosshairCursor) {
+            SDL_SetCursor(crosshairCursor);
         }
     };
     auto clampToCanvas = [&](SDL_FPoint p) {
@@ -579,8 +685,151 @@ int main(int argc, char* argv[]) {
         p.y = std::clamp(p.y, 0.0f, canvasH);
         return p;
     };
+
+    auto interpolateQuad = [](const std::array<SDL_FPoint, 4>& q, float u, float v) {
+        const SDL_FPoint top{
+            q[0].x + (q[1].x - q[0].x) * u,
+            q[0].y + (q[1].y - q[0].y) * u
+        };
+        const SDL_FPoint bottom{
+            q[3].x + (q[2].x - q[3].x) * u,
+            q[3].y + (q[2].y - q[3].y) * u
+        };
+        return SDL_FPoint{
+            top.x + (bottom.x - top.x) * v,
+            top.y + (bottom.y - top.y) * v
+        };
+    };
+    auto quadLocalCoords = [](const std::array<SDL_FPoint, 4>& q, SDL_FPoint p,
+                              float& u, float& v) {
+        const float ax = q[1].x - q[0].x;
+        const float ay = q[1].y - q[0].y;
+        const float bx = q[3].x - q[0].x;
+        const float by = q[3].y - q[0].y;
+        const float px = p.x - q[0].x;
+        const float py = p.y - q[0].y;
+        const float det = ax * by - ay * bx;
+        if (std::abs(det) < 1e-6f) return false;
+        u = (px * by - py * bx) / det;
+        v = (ax * py - ay * px) / det;
+        return true;
+    };
+    auto findOcrLine = [&](SDL_FPoint canvasPoint, int& lineIdx, int& charIdx,
+                           bool allowNearest) {
+        if (ocrOverlay.empty()) return false;
+
+        auto assignChar = [&](int index, float u) {
+            const int count = static_cast<int>(ocrOverlay[index].chars.size());
+            if (count <= 0) return;
+            lineIdx = index;
+            charIdx = std::clamp(
+                static_cast<int>(std::floor(std::clamp(u, 0.0f, 0.999999f) * count)),
+                0, count - 1);
+        };
+
+        for (int i = 0; i < static_cast<int>(ocrOverlay.size()); ++i) {
+            if (ocrOverlay[i].chars.empty()) continue;
+            float u = 0.0f;
+            float v = 0.0f;
+            if (!quadLocalCoords(ocrOverlay[i].quad, canvasPoint, u, v)) continue;
+            if (u >= -0.02f && u <= 1.02f && v >= -0.02f && v <= 1.02f) {
+                assignChar(i, u);
+                return true;
+            }
+        }
+        if (!allowNearest) return false;
+
+        int bestLine = -1;
+        float bestU = 0.0f;
+        float bestDist = 1e30f;
+        for (int i = 0; i < static_cast<int>(ocrOverlay.size()); ++i) {
+            if (ocrOverlay[i].chars.empty()) continue;
+            float u = 0.0f;
+            float v = 0.0f;
+            if (!quadLocalCoords(ocrOverlay[i].quad, canvasPoint, u, v)) continue;
+            const float clampedU = std::clamp(u, 0.0f, 1.0f);
+            const float clampedV = std::clamp(v, 0.0f, 1.0f);
+            const SDL_FPoint nearest = interpolateQuad(
+                ocrOverlay[i].quad, clampedU, clampedV);
+            const float dx = nearest.x - canvasPoint.x;
+            const float dy = nearest.y - canvasPoint.y;
+            const float dist = dx * dx + dy * dy;
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestLine = i;
+                bestU = clampedU;
+            }
+        }
+        if (bestLine < 0) return false;
+        assignChar(bestLine, bestU);
+        return true;
+    };
+    auto normalizedOcrSelection = [&](int& startLine, int& startChar,
+                                      int& endLine, int& endChar) {
+        startLine = ocrSelAnchorLine;
+        startChar = ocrSelAnchorChar;
+        endLine = ocrSelCurrentLine;
+        endChar = ocrSelCurrentChar;
+        if (endLine < startLine ||
+            (endLine == startLine && endChar < startChar)) {
+            std::swap(startLine, endLine);
+            std::swap(startChar, endChar);
+        }
+    };
+    auto isOcrCharSelected = [&](int lineIdx, int charIdx) {
+        if (!ocrHasSelection) return false;
+        int startLine = 0, startChar = 0, endLine = 0, endChar = 0;
+        normalizedOcrSelection(startLine, startChar, endLine, endChar);
+        const bool afterStart = lineIdx > startLine ||
+            (lineIdx == startLine && charIdx >= startChar);
+        const bool beforeEnd = lineIdx < endLine ||
+            (lineIdx == endLine && charIdx <= endChar);
+        return afterStart && beforeEnd;
+    };
+    auto ocrSelectionText = [&]() {
+        std::string out;
+        if (!ocrHasSelection || ocrOverlay.empty()) return out;
+        int startLine = 0, startChar = 0, endLine = 0, endChar = 0;
+        normalizedOcrSelection(startLine, startChar, endLine, endChar);
+        for (int li = startLine; li <= endLine; ++li) {
+            if (li < 0 || li >= static_cast<int>(ocrOverlay.size())) continue;
+            const auto& chars = ocrOverlay[li].chars;
+            if (chars.empty()) {
+                if (li != endLine) out.push_back('\n');
+                continue;
+            }
+            int from = (li == startLine) ? startChar : 0;
+            int to = (li == endLine) ? endChar
+                                     : static_cast<int>(chars.size()) - 1;
+            from = std::clamp(from, 0, static_cast<int>(chars.size()) - 1);
+            to = std::clamp(to, 0, static_cast<int>(chars.size()) - 1);
+            for (int ci = from; ci <= to; ++ci) {
+                out += chars[ci];
+            }
+            if (li != endLine) out.push_back('\n');
+        }
+        return out;
+    };
+    auto copyOcrSelection = [&]() {
+        const std::string selected = ocrSelectionText();
+        if (selected.empty()) return;
+        if (SDL_SetClipboardText(selected.c_str()) != 0) {
+            setStatus("Clipboard error");
+            return;
+        }
+        std::println("OCR selected: {}", selected);
+        std::string preview = selected;
+        for (char& c : preview) {
+            if (c == '\n' || c == '\r') c = ' ';
+        }
+        if (preview.size() > 60) {
+            preview = preview.substr(0, 57) + "...";
+        }
+        setStatus(std::format("Copied: {}", preview));
+    };
+
     auto runOcr = [&](int x0, int y0, int x1, int y1) {
-        if (!ocrModel) {
+        if (!ocrPipeline) {
             setStatus("OCR unavailable");
             return;
         }
@@ -591,35 +840,59 @@ int main(int argc, char* argv[]) {
             return;
         }
 
-        std::vector<unsigned char> crop(static_cast<std::size_t>(w) * h * 4);
-        for (int row = 0; row < h; ++row) {
-            const unsigned char* src = pixels +
-                ((static_cast<std::size_t>(y0 + row) * fullW + x0) * 4);
-            std::memcpy(crop.data() + static_cast<std::size_t>(row) * w * 4, src,
-                        static_cast<std::size_t>(w) * 4);
-        }
-
         try {
-            parseq::Image image(w, h, 4, std::move(crop));
-            parseq::PredictionResult result = ocrModel->predict(image);
-            if (result.text.empty()) {
+            cv::Mat rgba(h, w, CV_8UC4);
+            for (int row = 0; row < h; ++row) {
+                const unsigned char* src = pixels +
+                    ((static_cast<std::size_t>(y0 + row) * fullW + x0) * 4);
+                std::memcpy(rgba.ptr(row), src, static_cast<std::size_t>(w) * 4);
+            }
+            cv::Mat bgr;
+            cv::cvtColor(rgba, bgr, cv::COLOR_RGBA2BGR);
+
+            const ppcpp::OcrResult result = ocrPipeline->predict(bgr);
+            clearOcrOverlay();
+            const float toCanvasX = canvasW / static_cast<float>(fullW);
+            const float toCanvasY = canvasH / static_cast<float>(fullH);
+            auto toCanvas = [&](const ppcpp::ImagePoint& p) -> SDL_FPoint {
+                return SDL_FPoint{
+                    (static_cast<float>(x0) + p.x) * toCanvasX,
+                    (static_cast<float>(y0) + p.y) * toCanvasY
+                };
+            };
+
+            for (const ppcpp::OcrLine& line : result.lines) {
+                if (line.text.empty()) continue;
+                OcrOverlayLine overlay;
+                overlay.quad = {
+                    toCanvas(line.box.top_left),
+                    toCanvas(line.box.top_right),
+                    toCanvas(line.box.bottom_right),
+                    toCanvas(line.box.bottom_left),
+                };
+                overlay.text = line.text;
+                if (!line.tokens.empty()) {
+                    overlay.chars.reserve(line.tokens.size());
+                    for (const ppcpp::RecognizedToken& token : line.tokens) {
+                        overlay.chars.push_back(token.token);
+                    }
+                }
+                if (overlay.chars.empty()) {
+                    overlay.chars = splitUtf8Chars(line.text);
+                }
+                ocrOverlay.push_back(std::move(overlay));
+            }
+
+            if (ocrOverlay.empty()) {
                 setStatus("No text found");
                 return;
             }
-            std::println("OCR: {}", result.text);
-            if (SDL_SetClipboardText(result.text.c_str()) != 0) {
-                setStatus("Clipboard error");
-                return;
-            }
-            std::string preview = result.text;
-            for (char& c : preview) {
-                if (c == '\n' || c == '\r') c = ' ';
-            }
-            if (preview.size() > 60) {
-                preview = preview.substr(0, 57) + "...";
-            }
-            setStatus(std::format("Copied: {}", preview));
+            std::println("OCR: {} lines", ocrOverlay.size());
+            setStatus(
+                std::format("OCR: {} lines - drag over text to select", ocrOverlay.size()),
+                3500);
         } catch (const std::exception& error) {
+            clearOcrOverlay();
             std::println(stderr, "OCR failed: {}", error.what());
             setStatus("OCR failed");
         }
@@ -746,6 +1019,13 @@ int main(int argc, char* argv[]) {
             if (ev.key.keysym.sym == SDLK_ESCAPE) {
                 if (ocrMode) {
                     cancelOcr();
+                } else if (!ocrOverlay.empty()) {
+                    clearOcrOverlay();
+                    statusText.clear();
+                    statusUntil = 0;
+                    if (arrowCursor) {
+                        SDL_SetCursor(arrowCursor);
+                    }
                 } else {
                     running = false;
                 }
@@ -756,20 +1036,20 @@ int main(int argc, char* argv[]) {
             } else if (ev.key.keysym.sym == SDLK_q) {
                 running = false;
             } else if (ev.key.keysym.sym == SDLK_o && ev.key.repeat == 0) {
-                if (!ocrModel) {
-                    setStatus("OCR unavailable");
-                } else if (!isDrawing && !isDragging) {
-                    // Freeze the current view so selection maps cleanly to canvas pixels.
-                    currentZoom = targetZoom;
-                    currentOffX = targetOffX;
-                    currentOffY = targetOffY;
-                    spotlightOn = false;
-                    ocrMode = true;
-                    ocrSelecting = false;
-                    setStatus("Drag to select text", 1800);
-                    if (crosshairCursor) {
-                        SDL_SetCursor(crosshairCursor);
+                if (!pollOcrLoad()) {
+                    if (!ocrLoadDone) {
+                        pendingOcrStart = true;
+                        setStatus("Loading OCR...", 5000);
+                    } else {
+                        setStatus("OCR unavailable");
                     }
+                } else if (!isDrawing && !isDragging) {
+                    beginOcrSelection();
+                }
+            } else if (ev.key.keysym.sym == SDLK_c &&
+                       (SDL_GetModState() & KMOD_CTRL) != 0) {
+                if (ocrHasSelection) {
+                    copyOcrSelection();
                 }
             } else if (ev.key.keysym.sym == SDLK_r || ev.key.keysym.sym == SDLK_0 ||
                        ev.key.keysym.sym == SDLK_BACKSPACE) {
@@ -805,7 +1085,7 @@ int main(int argc, char* argv[]) {
                 spotlightRadius = std::min(viewH * 0.7f, spotlightRadius + 20.0f);
             }
         } else if (ev.type == SDL_MOUSEWHEEL) {
-            if (ocrMode) {
+            if (ocrMode || ocrTextSelecting) {
                 return;
             }
             float wheelDelta = (ev.wheel.preciseY != 0.0f) ? ev.wheel.preciseY
@@ -875,8 +1155,31 @@ int main(int argc, char* argv[]) {
                 }
             } else if (ev.button.button == SDL_BUTTON_LEFT) {
                 if (!isDrawing) {
-                    // Left mouse button drags around the canvas, including between screens
-                    isDragging = true;
+                    updateLiveCursor();
+                    const SDL_FPoint canvasPoint =
+                        screenToWorld(cursorLogicalX, cursorLogicalY);
+                    int hitLine = -1;
+                    int hitChar = 0;
+                    if (!ocrOverlay.empty() &&
+                        findOcrLine(canvasPoint, hitLine, hitChar, false)) {
+                        ocrHasSelection = true;
+                        ocrTextSelecting = true;
+                        ocrSelectionDragged = false;
+                        ocrSelAnchorLine = hitLine;
+                        ocrSelAnchorChar = hitChar;
+                        ocrSelCurrentLine = hitLine;
+                        ocrSelCurrentChar = hitChar;
+                        ocrHoverLine = hitLine;
+                        if (ibeamCursor) {
+                            SDL_SetCursor(ibeamCursor);
+                        }
+                    } else {
+                        if (!ocrOverlay.empty()) {
+                            clearOcrSelection();
+                        }
+                        // Left mouse button drags around the canvas, including between screens
+                        isDragging = true;
+                    }
                 }
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                 if (!isDragging) {
@@ -910,6 +1213,25 @@ int main(int argc, char* argv[]) {
                 }
                 return;
             }
+            if (ev.button.button == SDL_BUTTON_LEFT && ocrTextSelecting) {
+                ocrTextSelecting = false;
+                if (!ocrSelectionDragged &&
+                    ocrSelAnchorLine >= 0 &&
+                    ocrSelAnchorLine < static_cast<int>(ocrOverlay.size())) {
+                    const int count = static_cast<int>(
+                        ocrOverlay[ocrSelAnchorLine].chars.size());
+                    if (count > 0) {
+                        ocrSelAnchorChar = 0;
+                        ocrSelCurrentLine = ocrSelAnchorLine;
+                        ocrSelCurrentChar = count - 1;
+                    }
+                }
+                copyOcrSelection();
+                if (arrowCursor) {
+                    SDL_SetCursor(arrowCursor);
+                }
+                return;
+            }
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 isDragging = false;
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
@@ -931,6 +1253,21 @@ int main(int argc, char* argv[]) {
                 }
                 return;
             }
+            if (ocrTextSelecting) {
+                const SDL_FPoint canvasPoint =
+                    screenToWorld(cursorLogicalX, cursorLogicalY);
+                int hitLine = -1;
+                int hitChar = 0;
+                if (findOcrLine(canvasPoint, hitLine, hitChar, true)) {
+                    if (hitLine != ocrSelCurrentLine ||
+                        hitChar != ocrSelCurrentChar) {
+                        ocrSelCurrentLine = hitLine;
+                        ocrSelCurrentChar = hitChar;
+                        ocrSelectionDragged = true;
+                    }
+                }
+                return;
+            }
             if (isDrawing) {
                 const SDL_FPoint p = screenToWorld(cursorLogicalX, cursorLogicalY);
                 if (activeDrawing.tool == DrawTool::Measure) {
@@ -949,6 +1286,18 @@ int main(int argc, char* argv[]) {
 
                 currentOffX = targetOffX;
                 currentOffY = targetOffY;
+            } else if (!ocrOverlay.empty()) {
+                const SDL_FPoint canvasPoint =
+                    screenToWorld(cursorLogicalX, cursorLogicalY);
+                int hitLine = -1;
+                int hitChar = 0;
+                ocrHoverLine = findOcrLine(canvasPoint, hitLine, hitChar, false)
+                    ? hitLine : -1;
+                if (ocrHoverLine >= 0) {
+                    if (ibeamCursor) SDL_SetCursor(ibeamCursor);
+                } else if (arrowCursor) {
+                    SDL_SetCursor(arrowCursor);
+                }
             }
         }
     };
@@ -961,6 +1310,18 @@ int main(int argc, char* argv[]) {
 
         while (SDL_PollEvent(&e)) {
             processEvent(e);
+        }
+
+        if (!ocrLoadDone) {
+            pollOcrLoad();
+        }
+        if (pendingOcrStart && ocrLoadDone) {
+            pendingOcrStart = false;
+            if (ocrPipeline && !isDrawing && !isDragging) {
+                beginOcrSelection();
+            } else if (!ocrPipeline) {
+                setStatus("OCR unavailable");
+            }
         }
 
         // Rigid tracking: fetch instantaneous hardware pointer coordinates
@@ -1074,7 +1435,97 @@ int main(int argc, char* argv[]) {
             drawDrawing(activeDrawing);
         }
 
-        // 4. OCR selection overlay, above annotations
+        // 4. OCR text overlay, above annotations. Recognized lines are shown on
+        //    top of the screenshot and characters can be selected with the mouse.
+        if (!ocrOverlay.empty()) {
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+            for (int li = 0; li < static_cast<int>(ocrOverlay.size()); ++li) {
+                const OcrOverlayLine& line = ocrOverlay[li];
+                SDL_FPoint screenQuad[4];
+                for (int k = 0; k < 4; ++k) {
+                    screenQuad[k] = worldToScreen(line.quad[k]);
+                }
+                float minX = screenQuad[0].x;
+                float minY = screenQuad[0].y;
+                float maxX = screenQuad[0].x;
+                float maxY = screenQuad[0].y;
+                for (int k = 1; k < 4; ++k) {
+                    minX = std::min(minX, screenQuad[k].x);
+                    minY = std::min(minY, screenQuad[k].y);
+                    maxX = std::max(maxX, screenQuad[k].x);
+                    maxY = std::max(maxY, screenQuad[k].y);
+                }
+                const SDL_FRect boxRect{ minX, minY, maxX - minX, maxY - minY };
+
+                // Solid black backing behind the recognized overlay text.
+                SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+                SDL_RenderFillRectF(renderer, &boxRect);
+
+                // Highlight selected characters.
+                const int charCount = static_cast<int>(line.chars.size());
+                if (ocrHasSelection && charCount > 0) {
+                    const SDL_Color selectColor{ 0x33, 0x99, 0xFF, 130 };
+                    for (int ci = 0; ci < charCount; ++ci) {
+                        if (!isOcrCharSelected(li, ci)) continue;
+                        const float u0 = static_cast<float>(ci) /
+                                         static_cast<float>(charCount);
+                        const float u1 = static_cast<float>(ci + 1) /
+                                         static_cast<float>(charCount);
+                        const SDL_FPoint q0 = worldToScreen(
+                            interpolateQuad(line.quad, u0, 0.0f));
+                        const SDL_FPoint q1 = worldToScreen(
+                            interpolateQuad(line.quad, u1, 0.0f));
+                        const SDL_FPoint q2 = worldToScreen(
+                            interpolateQuad(line.quad, u1, 1.0f));
+                        const SDL_FPoint q3 = worldToScreen(
+                            interpolateQuad(line.quad, u0, 1.0f));
+                        const SDL_Vertex verts[6] = {
+                            { q0, selectColor, { 0.0f, 0.0f } },
+                            { q1, selectColor, { 0.0f, 0.0f } },
+                            { q2, selectColor, { 0.0f, 0.0f } },
+                            { q0, selectColor, { 0.0f, 0.0f } },
+                            { q2, selectColor, { 0.0f, 0.0f } },
+                            { q3, selectColor, { 0.0f, 0.0f } },
+                        };
+                        SDL_RenderGeometry(renderer, nullptr, verts, 6, nullptr, 0);
+                    }
+                }
+
+                // Render the recognized text on top of the region.
+                const std::string display = ocrDisplayText(line);
+                if (!display.empty()) {
+                    const int baseW = stb_easy_font_width(
+                        const_cast<char*>(display.c_str()));
+                    const int baseH = stb_easy_font_height(
+                        const_cast<char*>(display.c_str()));
+                    if (baseW > 0 && baseH > 0) {
+                        const float maxScaleW =
+                            boxRect.w * 0.92f / static_cast<float>(baseW);
+                        const float maxScaleH =
+                            boxRect.h * 0.72f / 8.0f;
+                        const float scale = std::clamp(
+                            std::min(maxScaleW, maxScaleH), 0.5f, 4.0f);
+                        const float textW = static_cast<float>(baseW) * scale;
+                        const float lineH = static_cast<float>(baseH) * scale;
+                        const float tx = boxRect.x + (boxRect.w - textW) * 0.5f;
+                        const float ty = boxRect.y + (boxRect.h - lineH) * 0.5f;
+                        drawTextScaled(renderer, tx, ty, display.c_str(),
+                                       { 240, 250, 255, 255 }, scale);
+                    }
+                }
+
+                const SDL_Color borderColor = (li == ocrHoverLine)
+                    ? SDL_Color{ 255, 255, 255, 230 }
+                    : SDL_Color{ 0x33, 0xCC, 0xFF, 220 };
+                for (int k = 0; k < 4; ++k) {
+                    const SDL_FPoint a = screenQuad[k];
+                    const SDL_FPoint b = screenQuad[(k + 1) % 4];
+                    drawThickLine(renderer, a.x, a.y, b.x, b.y, 1.5f, borderColor);
+                }
+            }
+        }
+
+        // 5. OCR rectangle selection overlay, above annotations
         if (ocrMode && ocrSelecting) {
             const float minX = std::min(ocrStart.x, ocrEnd.x);
             const float maxX = std::max(ocrStart.x, ocrEnd.x);
@@ -1127,7 +1578,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 5. Frame: yellow normally, green while drawing, cyan during OCR selection
+        // 6. Frame: yellow normally, green while drawing, cyan during OCR selection
         const float BORDER_THICKNESS = 3.0f;
         const float borderW = viewW;
         const float borderH = viewH;
@@ -1153,7 +1604,7 @@ int main(int argc, char* argv[]) {
         };
         SDL_RenderFillRectsF(renderer, borderRects, 4);
 
-        // 6. Status message after OCR
+        // 7. Status message after OCR
         if (!statusText.empty() && SDL_GetTicks64() < statusUntil) {
             const float textScale = 2.0f;
             const float textW = static_cast<float>(
@@ -1187,6 +1638,7 @@ int main(int argc, char* argv[]) {
     }
     if (arrowCursor) SDL_FreeCursor(arrowCursor);
     if (crosshairCursor) SDL_FreeCursor(crosshairCursor);
+    if (ibeamCursor) SDL_FreeCursor(ibeamCursor);
     SDL_DestroyTexture(dimMaskTexture);
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);

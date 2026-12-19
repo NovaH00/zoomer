@@ -55,10 +55,10 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${THIRDPARTY_DIR}/stb
 )
 
-# LIB: parseq.cpp
-add_subdirectory(${THIRDPARTY_DIR}/parseq.cpp EXCLUDE_FROM_ALL)
+# LIB: ppcpp
+add_subdirectory(${THIRDPARTY_DIR}/ppcpp EXCLUDE_FROM_ALL)
 target_link_libraries(${PROJECT_NAME} PRIVATE
-    parseq::parseq
+    ppcpp_static
 )
 
 # Dev env

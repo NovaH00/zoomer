@@ -26,7 +26,7 @@ cmake --build build -j4
 - Ctrl + Z: Undo the last drawing
 - X: Clear all drawings
 - Middle mouse button: Toggle light bulb effect
-- O: Start OCR rectangle selection. Drag over text to copy the recognized text to the clipboard. Esc cancels.
+- O: Start OCR rectangle selection. Drag over a region to OCR all text in it and show a selectable text overlay on top. Drag with the left mouse button over the overlay to select and copy text, click a line to copy the whole line, Ctrl+C copies the current selection, and Esc clears the overlay (or cancels the active rectangle selection).
 - The frame is yellow normally, green while you draw, and cyan during OCR selection
 
 Only one `zoomer` instance runs at a time. Starting `zoomer` again closes the current instance and opens a new one with a fresh screenshot.
